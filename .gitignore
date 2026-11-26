@@ -1,0 +1,23 @@
+# Build directories
+/build*/
+/cmake-build-*/
+/Testing/
+
+# Editor / tool state
+/.idea/
+/.vscode/
+/.claude/
+*~
+__pycache__/
+
+# Your own recordings and generated images. Only the synthetic test
+# signals listed below are part of the repository; any other WAV you drop
+# into samples/ or the repo root stays local.
+/*.wav
+/*.png
+/samples/*.wav
+!/samples/50to880chirp.wav
+!/samples/80.wav
+!/samples/80hz_abrupt_700hz.wav
+!/samples/lofi-square.wav
+!/samples/sine80hz_100cycles.wav
