@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
     // f0*sigmaT == kMorletCycles regardless of hScale -- a genuine constant-Q
     // Morlet family, same as pywt's cmor at a fixed (bandwidth, center).
     // Passing f0Hz and cyclesPerSigma directly (rather than kMorletF0Hz/
-    // hScale/fScale) sidesteps reproducing wav_main.cpp's own kScaleMin/Max
+    // hScale/fScale) sidesteps reproducing wav_main.cpp's own scale range
     // plumbing for a tool that only ever needs one row at a time.
     const double sigmaSeconds = cyclesPerSigma / f0Hz;
 

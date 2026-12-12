@@ -2,6 +2,7 @@
 
 #include "wavelet.hpp"
 #include "mother_wavelet.hpp"
+#include "ranges.hpp"
 
 #include <cmath>
 #include <limits>
@@ -32,7 +33,7 @@ TEST(MorletMotherWavelet, WidensWithSigma) {
 TEST(MorletMotherWavelet, ClampsAnAbsurdSigmaInsteadOfCrashing) {
     // Regression test for a real crash (found via UBSan -- see wav_main.cpp
     // ~line 1918/CMakeLists.txt's SANITIZE option): a caller that forgets to
-    // clamp hScale to this app's [kScaleMin, kScaleMax] can hand this an
+    // clamp hScale to this app's own range (ranges.hpp) can hand this an
     // effectively-unbounded sigmaTSeconds. `support * sampleRate` then
     // overflows what std::llround can represent, which is undefined
     // behavior -- confirmed to land on LONG_MIN on this platform, which then
@@ -500,6 +501,40 @@ TEST(MexicanHatMotherWavelet, ReferenceCarrierHzMatchesTheRickerWaveletsSpectral
     EXPECT_NEAR(actual, expected, expected * 1e-9);
 }
 
+// ─── tuneWaveletToHz ─────────────────────────────────────────────────────────
+
+TEST(TuneWaveletToHz, HitsTheRequestedFrequencyWithTheRequestedCyclesWhenTheyFit) {
+    const WaveletFamilyParams p{kSampleRate, 20.0, 0.25};
+    const MotherWavelet& morlet = WaveletByName("MORLET");
+    for (double hz : {20.0, 440.0, 20000.0}) {
+        const WaveletTuning t = tuneWaveletToHz(morlet, hz, /*fScale=*/1.0, /*maxHScale=*/2.0, p);
+        EXPECT_NEAR(morlet.referenceCarrierHz(t.hScale, t.fScale, p), hz, 1e-9 * hz);
+        EXPECT_DOUBLE_EQ(t.fScale, 1.0);
+        EXPECT_LE(t.hScale, 2.0);
+    }
+}
+
+// Clamping the width alone would leave this wavelet at 200 Hz while its row is
+// labelled 20 Hz.
+TEST(TuneWaveletToHz, GivesUpCyclesNotFrequencyWhenTheWaveletWouldBeTooLong) {
+    const WaveletFamilyParams p{kSampleRate, 20.0, 0.25};
+    const MotherWavelet& morlet = WaveletByName("MORLET");
+    const WaveletTuning t = tuneWaveletToHz(morlet, 20.0, /*fScale=*/20.0, /*maxHScale=*/2.0, p);
+    EXPECT_DOUBLE_EQ(t.hScale, 2.0);
+    EXPECT_NEAR(morlet.referenceCarrierHz(t.hScale, t.fScale, p), 20.0, 1e-9);
+    EXPECT_NEAR(t.fScale, 2.0, 1e-12); // 10 of the 100 cycles per sigma fit
+}
+
+TEST(TuneWaveletToHz, AFamilyWithoutAFrequencyParameterIsJustClamped) {
+    const WaveletFamilyParams p{kSampleRate, 20.0, 0.25};
+    const MotherWavelet& hat = WaveletByName("MEXICAN HAT");
+    const WaveletTuning fits = tuneWaveletToHz(hat, 20.0, 1.0, 2.0, p);
+    EXPECT_NEAR(hat.referenceCarrierHz(fits.hScale, 1.0, p), 20.0, 1e-9);
+    const WaveletTuning tooLong = tuneWaveletToHz(hat, 0.01, 1.0, 2.0, p);
+    EXPECT_DOUBLE_EQ(tooLong.hScale, 2.0);
+    EXPECT_DOUBLE_EQ(tooLong.fScale, 1.0);
+}
+
 TEST(ComputeHeatmapRow, MagnitudeRidgePeaksAndPhaseResidualStaysNearZeroOnAMatchedTone) {
     // A long, plain 200Hz tone convolved against a Morlet row dialed to
     // exactly 200Hz should show a strong, near-uniform magnitude across
@@ -673,12 +708,31 @@ TEST(ComputeHeatmapRow, LinearChirpRidgeTracksTheKnownInstantaneousFrequency) {
     }
 }
 
-// ── ComputeHeatmapRow (Mexican Hat): the time-domain kernel path ───────────
-// Mexican Hat has no closed-form spectrum hook (MotherWavelet::analyticBand),
-// so its rows always take computeHeatmapRowViaKernel -- this keeps that path
-// covered end to end for a family other than Morlet. Mexican Hat has no
-// shape parameter (fScale is ignored); its only knob is sigma, dilated by
-// hScale, and referenceCarrierHz is its spectral peak sqrt(2)/(2 pi sigma).
+// ── ComputeHeatmapRow (Mexican Hat), by both paths ─────────────────────────
+// Mexican Hat has no shape parameter (fScale is ignored); its only knob is
+// sigma, dilated by hScale, and referenceCarrierHz is its spectral peak
+// sqrt(2)/(2 pi sigma).
+
+namespace {
+
+// A Mexican hat that doesn't offer its closed form, as a custom wavelet might
+// not: its rows always take computeHeatmapRowViaKernel, which neither
+// built-in family normally does any more. Deliberately not registered.
+class SampledMexicanHat : public MotherWavelet {
+public:
+    const char* name() const override { return "SAMPLED MEXICAN HAT"; }
+    bool hasFrequencyParam() const override { return false; }
+    std::vector<float> build(double hScale, double, const WaveletFamilyParams& p, double sigmaMultiple,
+                             double sampleRateOverride) const override {
+        return WaveletByName("MEXICAN HAT").build(hScale, 1.0, p, sigmaMultiple, sampleRateOverride);
+    }
+    double referenceCarrierHz(double hScale, double, const WaveletFamilyParams& p) const override {
+        return WaveletByName("MEXICAN HAT").referenceCarrierHz(hScale, 1.0, p);
+    }
+};
+const SampledMexicanHat kSampledMexicanHat;
+
+} // namespace
 
 TEST(ComputeHeatmapRow, MexicanHatScaleSweepRecoversTheKnownFrequencyOfAStationaryTone) {
     const double trueFreq = 50.0;
@@ -704,22 +758,24 @@ TEST(ComputeHeatmapRow, MexicanHatScaleSweepRecoversTheKnownFrequencyOfAStationa
     shared.prepare(signal, (size_t)(2 * maxHalf + 1));
 
     constexpr int cols = 64;
-    int   bestScale = 0;
-    float bestMag   = -1.0f;
-    for (int s = 0; s < numScales; ++s) {
-        std::vector<float> mag, phase;
-        computeHeatmapRow(shared, hat, hScales[s], /*fScale=*/1.0, cols, kRowTestParams, /*kernelSigmaMultiple=*/3.0,
-                          mag, phase);
-        float m = mag[cols / 2];
-        if (m > bestMag) { bestMag = m; bestScale = s; }
-    }
+    for (const MotherWavelet* w : {&hat, static_cast<const MotherWavelet*>(&kSampledMexicanHat)}) {
+        int   bestScale = 0;
+        float bestMag   = -1.0f;
+        for (int s = 0; s < numScales; ++s) {
+            std::vector<float> mag, phase;
+            computeHeatmapRow(shared, *w, hScales[s], /*fScale=*/1.0, cols, kRowTestParams, /*kernelSigmaMultiple=*/3.0,
+                              mag, phase);
+            float m = mag[cols / 2];
+            if (m > bestMag) { bestMag = m; bestScale = s; }
+        }
 
-    // Energy normalization weights wider scales up by sqrt(scale), which
-    // moves the best-matching scale ~12% wider than the one whose spectral
-    // peak is exactly at trueFreq -- hence the 20% tolerance.
-    double recoveredFreq = hat.referenceCarrierHz(hScales[bestScale], 1.0, kRowTestParams);
-    EXPECT_NEAR(recoveredFreq, trueFreq, trueFreq * 0.2)
-        << "expected~" << trueFreq << "Hz, recovered=" << recoveredFreq << "Hz";
+        // Energy normalization weights wider scales up by sqrt(scale), which
+        // moves the best-matching scale ~12% wider than the one whose spectral
+        // peak is exactly at trueFreq -- hence the 20% tolerance.
+        double recoveredFreq = hat.referenceCarrierHz(hScales[bestScale], 1.0, kRowTestParams);
+        EXPECT_NEAR(recoveredFreq, trueFreq, trueFreq * 0.2)
+            << w->name() << ": expected~" << trueFreq << "Hz, recovered=" << recoveredFreq << "Hz";
+    }
 }
 
 TEST(ComputeHeatmapRow, SilenceProducesZeroMagnitudeEverywhere) {
@@ -936,14 +992,15 @@ TEST(ComputeHeatmapRowBandLimited, DeclinesWhereTheKernelPathMustBeUsed) {
     shared.prepare(signal, (size_t)(2 * std::llround(4.0 * kRowTestParams.baseSigmaSeconds * kSampleRate) + 1));
 
     // No closed form.
-    EXPECT_FALSE(computeHeatmapRowBandLimited(shared, WaveletByName("MEXICAN HAT"), 1.0, 1.0, 64, kRowTestParams, 3.0,
+    EXPECT_FALSE(computeHeatmapRowBandLimited(shared, kSampledMexicanHat, 1.0, 1.0, 64, kRowTestParams, 3.0,
                                               mag, phase));
-    // Band reaching Nyquist: f0 = 100Hz / 0.0045 ~ 22kHz, just under 24kHz.
-    EXPECT_FALSE(computeHeatmapRowBandLimited(shared, WaveletByName("MORLET"), 0.0045, 1.0, 64, kRowTestParams, 3.0,
-                                              mag, phase));
-    // Fine at the same settings an octave lower.
-    EXPECT_TRUE(computeHeatmapRowBandLimited(shared, WaveletByName("MORLET"), 0.009, 1.0, 64, kRowTestParams, 3.0,
+    // A band reaching Nyquist is cut there, not declined: f0 = 100Hz / 0.0045
+    // ~ 22kHz, just under 24kHz.
+    EXPECT_TRUE(computeHeatmapRowBandLimited(shared, WaveletByName("MORLET"), 0.0045, 1.0, 64, kRowTestParams, 3.0,
                                              mag, phase));
+    // Nothing of the band left below Nyquist: f0 = 100kHz.
+    EXPECT_FALSE(computeHeatmapRowBandLimited(shared, WaveletByName("MORLET"), 0.001, 1.0, 64, kRowTestParams, 3.0,
+                                              mag, phase));
 
     // A half-cycle Morlet: real response at DC (see kBandLimitedMaxDcResponse).
     EXPECT_FALSE(computeHeatmapRowBandLimited(shared, WaveletByName("MORLET"), 1.0, 0.1, 64, kRowTestParams, 3.0,
@@ -954,6 +1011,341 @@ TEST(ComputeHeatmapRowBandLimited, DeclinesWhereTheKernelPathMustBeUsed) {
     tight.prepare(signal, 101);
     EXPECT_FALSE(computeHeatmapRowBandLimited(tight, WaveletByName("MORLET"), 1.0, 1.0, 64, kRowTestParams, 3.0,
                                               mag, phase));
+}
+
+TEST(ComputeHeatmapRowBandLimited, MexicanHatMatchesItsOwnSampledKernelSampleForSample) {
+    // Mid-range, where sampling is harmless (sigma is ~100 samples). Cut at 6
+    // sigma rather than the usual 3, whose missing tails leave the sampled
+    // hat a DC response the real one doesn't have.
+    const size_t n = 24000;
+    const std::vector<float> signal = MixedTestSignal(n);
+    const double hScale = 100.0 / kSampleRate / kRowTestParams.baseSigmaSeconds;
+    SharedSignalSpectrum shared;
+    shared.prepare(signal, 4001);
+
+    for (bool rawPhase : {false, true}) {
+        std::vector<float> mag, phase, refMag, refPhase;
+        ASSERT_TRUE(computeHeatmapRowBandLimited(shared, WaveletByName("MEXICAN HAT"), hScale, 1.0, (int)n,
+                                                 kRowTestParams, 6.0, mag, phase, rawPhase));
+        computeHeatmapRowViaKernel(shared, kSampledMexicanHat, hScale, 1.0, (int)n, kRowTestParams, 6.0,
+                                   refMag, refPhase, rawPhase);
+        const float rowMax = *std::max_element(refMag.begin(), refMag.end());
+        int compared = 0;
+        for (size_t i = 0; i < n; ++i) {
+            EXPECT_NEAR(mag[i], refMag[i], 0.02f * rowMax) << "i=" << i;
+            if (refMag[i] < 0.1f * rowMax) continue; // phase is meaningless near silence
+            EXPECT_NEAR(wrapToPi((double)phase[i] - (double)refPhase[i]), 0.0, 0.05) << "i=" << i;
+            ++compared;
+        }
+        EXPECT_GT(compared, (int)n / 10);
+    }
+}
+
+// ── computeHeatmapRowInBlocks ───────────────────────────────────────────────
+
+TEST(ComputeHeatmapRowInBlocks, MatchesTheWholeRecordingTransform) {
+    // 40000 samples: several blocks, but few enough points that
+    // computeHeatmapRowBandLimited does it in one transform.
+    const size_t n = 40000;
+    const std::vector<float> signal = MixedTestSignal(n);
+    SharedSignalSpectrum shared;
+    shared.prepare(signal, 4001);
+    ASSERT_LE(shared.fftSize, kBlockedRowMinPoints);
+
+    struct Case { const char* family; double cycles, hz; };
+    for (Case c : {Case{"MEXICAN HAT", 5.0, 2000.0}, Case{"MEXICAN HAT", 5.0, 22000.0}, Case{"MORLET", 1.0, 20000.0},
+                   Case{"MORLET", 5.0, 3000.0}, Case{"MORLET", 5.0, 22000.0}}) {
+        const MotherWavelet& w = WaveletByName(c.family);
+        const WaveletTuning t = tuneWaveletToHz(w, c.hz, c.cycles / 5.0, 2.0, {kSampleRate, 20.0, 0.25});
+        const WaveletFamilyParams p{kSampleRate, 20.0, 0.25};
+        std::vector<float> perSample, perSamplePhase;
+        for (bool rawPhase : {false, true}) {
+            // One column per sample, so neither side decimates.
+            std::vector<float> mag, phase;
+            ASSERT_TRUE(computeHeatmapRowInBlocks(shared, w, t.hScale, t.fScale, (int)n, p, 3.0, mag, phase, rawPhase,
+                                                  CwtNorm::Amplitude));
+            ASSERT_TRUE(computeHeatmapRowBandLimited(shared, w, t.hScale, t.fScale, (int)n, p, 3.0, perSample,
+                                                     perSamplePhase, rawPhase, CwtNorm::Amplitude));
+            const float rowMax = *std::max_element(perSample.begin(), perSample.end());
+            float worstMag = 0.0f;
+            double worstPhase = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                worstMag = std::max(worstMag, std::fabs(mag[i] - perSample[i]));
+                if (perSample[i] > 0.1f * rowMax)
+                    worstPhase = std::max(worstPhase, std::fabs(wrapToPi((double)phase[i] - (double)perSamplePhase[i])));
+            }
+            EXPECT_LE(worstMag, 0.002f * rowMax) << c.family << " cycles=" << c.cycles << " hz=" << c.hz;
+            EXPECT_LE(worstPhase, 0.03) << c.family << " cycles=" << c.cycles << " hz=" << c.hz;
+        }
+        // Few columns, so the blocks decimate where the band allows. Same
+        // contract as MagnitudeMatchesTheKernelPathAcrossScalesAndQ above:
+        // between the true maximum of the column and that of the column
+        // shrunk by 1/8 at both ends.
+        constexpr int cols = 64;
+        std::vector<float> mag, phase;
+        ASSERT_TRUE(computeHeatmapRowInBlocks(shared, w, t.hScale, t.fScale, cols, p, 3.0, mag, phase, false,
+                                              CwtNorm::Amplitude));
+        const float slack = 0.02f * *std::max_element(perSample.begin(), perSample.end());
+        for (int col = 0; col < cols; ++col) {
+            const size_t lo = (size_t)col * n / cols, hi = (size_t)(col + 1) * n / cols, shrink = (hi - lo) / 8 + 1;
+            const auto at = [&](size_t i) { return perSample.begin() + (long)i; };
+            EXPECT_LE(mag[col], *std::max_element(at(lo), at(hi)) + slack)
+                << c.family << " cycles=" << c.cycles << " hz=" << c.hz << " col=" << col;
+            EXPECT_GE(mag[col], *std::max_element(at(lo + shrink), at(hi - shrink)) - slack)
+                << c.family << " cycles=" << c.cycles << " hz=" << c.hz << " col=" << col;
+        }
+    }
+}
+
+TEST(ComputeHeatmapRowInBlocks, ALoudLowToneLeavesNoMarksAtTheBlockEdges) {
+    // Each block starts and ends at a different point of the tone's cycle; an
+    // unfaded jump there would show as a regular pattern in the top rows.
+    const WaveletFamilyParams p{kSampleRate, 20.0, 0.25};
+    const size_t n = 60000;
+    std::vector<float> signal(n);
+    for (size_t i = 0; i < n; ++i) signal[i] = (float)std::sin(2.0 * kPi * 33.0 * (double)i / kSampleRate);
+    applyHannEdgeTaper(signal, n / 10);
+    SharedSignalSpectrum shared;
+    shared.prepare(signal, 4001);
+    const MotherWavelet& hat = WaveletByName("MEXICAN HAT");
+    const WaveletTuning t = tuneWaveletToHz(hat, 20000.0, 1.0, 2.0, p);
+    std::vector<float> mag, phase;
+    ASSERT_TRUE(computeHeatmapRowInBlocks(shared, hat, t.hScale, t.fScale, 600, p, 3.0, mag, phase, false,
+                                          CwtNorm::Amplitude));
+    EXPECT_LE(*std::max_element(mag.begin(), mag.end()), 1e-4f);
+}
+
+TEST(ComputeHeatmapRowInBlocks, DeclinesWaveletsLongerThanItsMargin) {
+    const std::vector<float> signal = MixedTestSignal(40000);
+    SharedSignalSpectrum shared;
+    shared.prepare(signal, 4001);
+    const WaveletFamilyParams p{kSampleRate, 20.0, 0.25};
+    const MotherWavelet& morlet = WaveletByName("MORLET");
+    const WaveletTuning t = tuneWaveletToHz(morlet, 200.0, 1.0, 2.0, p);
+    std::vector<float> mag, phase;
+    EXPECT_FALSE(computeHeatmapRowInBlocks(shared, morlet, t.hScale, t.fScale, 64, p, 3.0, mag, phase));
+    EXPECT_TRUE(mag.empty());
+}
+
+// ── The scalogram's top edge, at the app's own settings ─────────────────────
+// wav_main.cpp's row layout (ranges.hpp's limits, log axis), over real sample
+// rates. Sampled kernels failed all of this near the top: at 44.1 kHz a Mexican
+// hat showed an 18 kHz tone at 15 kHz, and a one-cycle Morlet read 1.29 for a
+// 20 kHz tone of amplitude 1.
+
+namespace {
+
+struct EdgeSweep {
+    std::vector<double> rowHz;
+    std::vector<float>  reading; // each row's amplitude in the middle of the recording
+    int loudest() const { return (int)(std::max_element(reading.begin(), reading.end()) - reading.begin()); }
+};
+
+// `rows` rows from the top edge down to `span` times lower, for a unit tone.
+EdgeSweep SweepTone(const MotherWavelet& w, double cycles, double sampleRate, double toneHz, int rows, double span) {
+    const WaveletFamilyParams p{sampleRate, 20.0, 0.25};
+    const double topHz = scalogramHzRange(sampleRate).hi;
+    const size_t n = (size_t)(0.5 * sampleRate);
+    std::vector<float> signal(n);
+    for (size_t i = 0; i < n; ++i) signal[i] = (float)std::sin(2.0 * kPi * toneHz * (double)i / sampleRate);
+    applyHannEdgeTaper(signal, n / 10);
+    SharedSignalSpectrum shared;
+    shared.prepare(signal, (size_t)(0.5 * sampleRate));
+
+    EdgeSweep out;
+    constexpr int cols = 50;
+    for (int r = 0; r < rows; ++r) {
+        const double hz = topHz * std::pow(1.0 / span, (double)r / (double)(rows - 1));
+        const WaveletTuning t = tuneWaveletToHz(w, hz, cycles / 5.0, /*maxHScale=*/2.0, p);
+        std::vector<float> mag, phase;
+        computeHeatmapRow(shared, w, t.hScale, t.fScale, cols, p, 3.0, mag, phase, false, CwtNorm::Amplitude);
+        out.rowHz.push_back(hz);
+        out.reading.push_back(mag[cols / 2]);
+    }
+    return out;
+}
+
+} // namespace
+
+TEST(ScalogramTopEdge, TonesLandOnTheirOwnRowAtTheirOwnAmplitude) {
+    struct Case { const char* family; double cycles; };
+    for (double fs : {8000.0, 44100.0, 192000.0}) {
+        const double topHz = scalogramHzRange(fs).hi;
+        for (Case c : {Case{"MEXICAN HAT", 5.0}, Case{"MORLET", 1.0}, Case{"MORLET", 5.0}, Case{"MORLET", 20.0}}) {
+            constexpr int rows = 121;
+            for (int toneRow : {0, 9, 60}) { // the top edge, ~0.9 of it, and half of it
+                const double toneHz = topHz * std::pow(0.25, (double)toneRow / (rows - 1));
+                const EdgeSweep s = SweepTone(WaveletByName(c.family), c.cycles, fs, toneHz, rows, 4.0);
+                const int best = s.loudest();
+                EXPECT_LE(std::abs(best - toneRow), 1)
+                    << c.family << " cycles=" << c.cycles << " fs=" << fs << ": " << toneHz << "Hz tone shows at "
+                    << s.rowHz[best] << "Hz";
+                EXPECT_NEAR(s.reading[best], 1.0f, 0.02f)
+                    << c.family << " cycles=" << c.cycles << " fs=" << fs << " tone=" << toneHz;
+            }
+        }
+    }
+}
+
+TEST(ScalogramTopEdge, ALowToneLeavesNoFalseTraceUpThere) {
+    // What a Mexican hat row at topHz really responds with to a 1 kHz tone is
+    // r^2 exp(1 - r^2), r = 1000 / topHz: 0.007 at 44.1 kHz.
+    for (double fs : {8000.0, 44100.0, 192000.0}) {
+        const EdgeSweep s = SweepTone(WaveletByName("MEXICAN HAT"), 5.0, fs, 1000.0, 2, 1.01);
+        const double r = 1000.0 / s.rowHz[0];
+        EXPECT_NEAR(s.reading[0], r * r * std::exp(1.0 - r * r), 0.01) << "fs=" << fs;
+    }
+}
+
+// ── CwtNorm::Amplitude (wav_main.cpp's 'N' toggle) ──────────────────────────
+
+TEST(KernelGainAtHz, MatchesAThreeTapKernelsKnownResponse) {
+    // [0.25, 0.5, 0.25] has R(f) = 0.5 + 0.5 cos(2 pi f / fs) about its
+    // center: 1 at DC, 0.5 at fs/4, 0 at Nyquist.
+    const std::vector<float> k = {0.25f, 0.5f, 0.25f};
+    EXPECT_NEAR(kernelGainAtHz(k, 0.0, kSampleRate), 1.0, 1e-9);
+    EXPECT_NEAR(kernelGainAtHz(k, kSampleRate / 4.0, kSampleRate), 0.5, 1e-9);
+    EXPECT_NEAR(kernelGainAtHz(k, kSampleRate / 2.0, kSampleRate), 0.0, 1e-9);
+}
+
+namespace {
+
+// samples/80hz_abrupt_700hz.wav in miniature: one second of an 80 Hz
+// cosine, then one second of 700 Hz, both at amplitude kTwoToneAmp.
+constexpr double kTwoToneAmp = 0.5;
+std::vector<float> TwoToneSignal() {
+    const size_t half = (size_t)kSampleRate, n = 2 * half;
+    std::vector<float> s(n);
+    for (size_t i = 0; i < n; ++i) {
+        const double f = i < half ? 80.0 : 700.0;
+        s[i] = (float)(kTwoToneAmp * std::cos(2.0 * kPi * f * (double)i / kSampleRate));
+    }
+    return s;
+}
+
+} // namespace
+
+TEST(ComputeHeatmapRow, AmplitudeNormReadsEqualLoudnessTonesAtTheirOwnAmplitudeOnBothPaths) {
+    // The reported problem: two halves of identical amplitude, but under
+    // energy normalization the 700 Hz ridge reads sqrt(700/80) ~ 3x weaker
+    // than the 80 Hz one. In amplitude mode each matched row must read the
+    // tone's own amplitude, on both row paths. Sampled at each half's
+    // middle column, well clear of the switch at 1 s and of the edges.
+    const std::vector<float> signal = TwoToneSignal();
+    const double hLow = HScaleForFreq(80.0), hHigh = HScaleForFreq(700.0);
+    SharedSignalSpectrum shared;
+    shared.prepare(signal, (size_t)(2 * std::llround(4.0 * kRowTestParams.baseSigmaSeconds * hLow * kSampleRate) + 1));
+
+    constexpr int cols = 8; // columns 2 and 6 sit at 0.5 s and 1.5 s
+    const MotherWavelet& morlet = WaveletByName("MORLET");
+    std::vector<float> mag, phase;
+    auto read = [&](double h, int col, CwtNorm norm, bool bandLimited) {
+        if (bandLimited) {
+            EXPECT_TRUE(computeHeatmapRowBandLimited(shared, morlet, h, 1.0, cols, kRowTestParams, 3.0,
+                                                     mag, phase, false, norm));
+        } else {
+            computeHeatmapRowViaKernel(shared, morlet, h, 1.0, cols, kRowTestParams, 3.0, mag, phase, false, norm);
+        }
+        return (double)mag[(size_t)col];
+    };
+
+    for (bool bandLimited : {false, true}) {
+        EXPECT_NEAR(read(hLow, 2, CwtNorm::Amplitude, bandLimited), kTwoToneAmp, kTwoToneAmp * 0.01)
+            << "80 Hz, bandLimited=" << bandLimited;
+        EXPECT_NEAR(read(hHigh, 6, CwtNorm::Amplitude, bandLimited), kTwoToneAmp, kTwoToneAmp * 0.01)
+            << "700 Hz, bandLimited=" << bandLimited;
+
+        // Energy mode is untouched: the low ridge still reads sqrt(scale)
+        // stronger.
+        const double ratio = read(hLow, 2, CwtNorm::Energy, bandLimited) / read(hHigh, 6, CwtNorm::Energy, bandLimited);
+        EXPECT_NEAR(ratio, std::sqrt(700.0 / 80.0), 0.03) << "bandLimited=" << bandLimited;
+    }
+}
+
+TEST(ComputeHeatmapRow, AmplitudeNormLeavesPhaseAndRowShapeUnchanged) {
+    // A per-row constant, nothing more: the phase is bit-identical, and the
+    // magnitudes are the energy-mode ones times cwtRowAmplitudeGain's
+    // reciprocal -- the same gain wav_main.cpp uses to convert an 'O'
+    // search peak into scalogram units.
+    const std::vector<float> signal = TwoToneSignal();
+    SharedSignalSpectrum shared;
+    shared.prepare(signal, (size_t)(2 * std::llround(4.0 * kRowTestParams.baseSigmaSeconds * 2.0 * kSampleRate) + 1));
+
+    constexpr int cols = 64;
+    for (const MotherWavelet* family : {&WaveletByName("MORLET"), &WaveletByName("MEXICAN HAT"),
+                                        static_cast<const MotherWavelet*>(&kSampledMexicanHat)}) {
+        const MotherWavelet& w = *family;
+        for (double h : {0.2, 0.7, 2.0}) {
+            std::vector<float> eMag, ePhase, aMag, aPhase;
+            computeHeatmapRow(shared, w, h, 1.0, cols, kRowTestParams, 3.0, eMag, ePhase, false, CwtNorm::Energy);
+            computeHeatmapRow(shared, w, h, 1.0, cols, kRowTestParams, 3.0, aMag, aPhase, false, CwtNorm::Amplitude);
+            const double gain = cwtRowAmplitudeGain(w, h, 1.0, kRowTestParams, 3.0);
+            ASSERT_GT(gain, 0.0);
+            float rowMax = 0.0f;
+            for (float m : eMag) rowMax = std::max(rowMax, m);
+            for (int c = 0; c < cols; ++c) {
+                EXPECT_EQ(aPhase[c], ePhase[c]) << w.name() << " h=" << h << " col=" << c;
+                // 1%: the built-in families take the band-limited path,
+                // whose gain is the untruncated wavelet's; the 3-sigma
+                // kernel's differs by about that much.
+                EXPECT_NEAR(aMag[c] * gain, eMag[c], 0.01 * rowMax) << w.name() << " h=" << h << " col=" << c;
+            }
+        }
+    }
+}
+
+TEST(ComputeHeatmapRow, AmplitudeNormReadsAMexicanHatRowsOwnToneAtItsAmplitude) {
+    // The Mexican hat has no carrier; its reference frequency is its
+    // spectral peak. In amplitude mode the row tuned exactly to a tone reads
+    // that tone's amplitude, and no row of a sweep reads more.
+    //
+    // That also moves the sweep's ridge: MexicanHatScaleSweepRecoversTheKnownFrequencyOfAStationaryTone
+    // allows 20%, since energy normalization drags the best scale ~12%
+    // wide. In amplitude mode it lands within one grid step (~8%), on the
+    // near side of energy mode's pick. (This wavelet's ridge is broad enough
+    // that its two nearest rows differ by well under 1%, so one step is as
+    // tight as the grid can show.)
+    const double trueFreq = 50.0;
+    const size_t n = (size_t)std::llround(2.0 * kSampleRate);
+    std::vector<float> signal(n);
+    for (size_t i = 0; i < n; ++i)
+        signal[i] = (float)std::sin(2.0 * kPi * trueFreq * (double)i / kSampleRate);
+
+    const MotherWavelet& hat = WaveletByName("MEXICAN HAT");
+    const double hCenter = std::numbers::sqrt2 / (2.0 * kPi * trueFreq) / kRowTestParams.baseSigmaSeconds;
+    constexpr int numScales = 30;
+    std::vector<double> hScales(numScales);
+    const double logLo = std::log(hCenter * 0.3), logHi = std::log(hCenter * 3.0);
+    for (int s = 0; s < numScales; ++s)
+        hScales[s] = std::exp(logLo + (logHi - logLo) * (double)s / (double)(numScales - 1));
+
+    SharedSignalSpectrum shared;
+    shared.prepare(signal, (size_t)(2 * std::llround(3.0 * kRowTestParams.baseSigmaSeconds * hScales.back() * kSampleRate) + 1));
+
+    constexpr int cols = 64;
+    auto midColumn = [&](double h, CwtNorm norm) {
+        std::vector<float> mag, phase;
+        computeHeatmapRow(shared, hat, h, 1.0, cols, kRowTestParams, 3.0, mag, phase, false, norm);
+        return mag[cols / 2];
+    };
+    EXPECT_NEAR(midColumn(hCenter, CwtNorm::Amplitude), 1.0f, 0.01f); // unit-amplitude sine
+
+    auto bestOf = [&](CwtNorm norm, float& bestMag) {
+        int best = 0;
+        bestMag = -1.0f;
+        for (int s = 0; s < numScales; ++s) {
+            const float m = midColumn(hScales[s], norm);
+            if (m > bestMag) { bestMag = m; best = s; }
+        }
+        return hat.referenceCarrierHz(hScales[best], 1.0, kRowTestParams);
+    };
+    float ampPeak = 0.0f, energyPeak = 0.0f;
+    const double ampFreq = bestOf(CwtNorm::Amplitude, ampPeak);
+    const double energyFreq = bestOf(CwtNorm::Energy, energyPeak);
+    EXPECT_LE(ampPeak, 1.01f);
+    EXPECT_NEAR(ampFreq, trueFreq, trueFreq * 0.08) << "recovered=" << ampFreq << "Hz";
+    EXPECT_LT(std::fabs(ampFreq - trueFreq), std::fabs(energyFreq - trueFreq))
+        << "amplitude=" << ampFreq << "Hz, energy=" << energyFreq << "Hz";
 }
 
 // ── bestScaleFromHeatmap ─────────────────────────────────────────────────
@@ -985,6 +1377,21 @@ TEST(BestScaleFromHeatmap, FallsBackWhenTheGridIsEmpty) {
     std::vector<float> mag;
     std::vector<double> scales;
     EXPECT_DOUBLE_EQ(bestScaleFromHeatmap(mag, 0, 0, scales, /*fallback=*/2.5), 2.5);
+}
+
+TEST(BestScaleFromHeatmap, RowWeightsRankRowsInTheWeightedUnits) {
+    // How wav_main.cpp seeds the 'O' search from an amplitude-normalized
+    // scalogram: row 0 (a bright high-frequency row) wins on its own, but
+    // weighted by the rows' gains (growing with scale) row 2 does.
+    const int rows = 3, cols = 2;
+    std::vector<float> mag = {0.9f, 0.1f,   // row 0
+                              0.2f, 0.2f,   // row 1
+                              0.1f, 0.6f};  // row 2
+    std::vector<double> scales = {0.5, 1.0, 4.0};
+    EXPECT_DOUBLE_EQ(bestScaleFromHeatmap(mag, rows, cols, scales, -1.0), 0.5);
+    EXPECT_DOUBLE_EQ(bestScaleFromHeatmap(mag, rows, cols, scales, -1.0, {1.0, 2.0, 4.0}), 4.0);
+    // A weight vector of the wrong length is ignored rather than misread.
+    EXPECT_DOUBLE_EQ(bestScaleFromHeatmap(mag, rows, cols, scales, -1.0, {1.0, 2.0}), 0.5);
 }
 
 // ── findTopKLocalMaxima / patternSearchRefine2D (the 'O' search's top-K ────
@@ -1144,7 +1551,7 @@ TEST(RunPeakAmplitudeSearch, MorletFixedAtTheHeatmapsOwnScaleFindsAFarBetterPeak
     // wav_main.cpp's runSearchParallel fixes Morlet's horizScale (rather
     // than searching it, since the CWT scalogram's own Y-axis already
     // does) and searches only freqScale. The bug was fixing that scale at
-    // whatever A/D happened to be dialed to -- often still the 1.0x
+    // whatever scale the live wavelet had -- often still the 1.0x
     // default, e.g. right after loading a new file -- rather than at
     // where the live heatmap actually shows resonance. The fix is
     // bestScaleFromHeatmap (see its own tests above); this test checks
@@ -1164,7 +1571,7 @@ TEST(RunPeakAmplitudeSearch, MorletFixedAtTheHeatmapsOwnScaleFindsAFarBetterPeak
     // frequency is tuned via freqScale.
     const double burstFreqHz = 800.0;
     const double burstHScale = kRowTestParams.baseF0Hz / burstFreqHz; // 0.125 -- the "correct" scale
-    const double staleHScale = 1.0;                                   // the app's own A/D default
+    const double staleHScale = 1.0;                                   // the app's own startup scale
 
     double burstSigmaT = kRowTestParams.baseSigmaSeconds * burstHScale;
     std::vector<float> burst =

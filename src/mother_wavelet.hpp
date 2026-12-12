@@ -19,7 +19,7 @@
 //      which is out of scope here.
 // That's the whole integration surface: wav_main.cpp's Space key cycles
 // through every registered wavelet generically (see its familyIndexByName/
-// waveletFamily), and A/D (envelope scale), Z/X (reference frequency, if
+// waveletFamily), and Z/X (reference frequency, if
 // hasFrequencyParam() is true), the CWT scalogram, the CONVOLUTION BAND
 // panel, and the 'O' search all drive any registered wavelet through this
 // same interface -- whether it's one of the two built-ins or your own.
@@ -61,7 +61,7 @@ public:
     virtual bool hasFrequencyParam() const = 0;
 
     // Builds this family's kernel at the given (hScale, fScale): hScale
-    // dilates the envelope/period (A/D); fScale is the reference-frequency
+    // dilates the envelope/period; fScale is the reference-frequency
     // multiplier (Z/X), meaningful only when hasFrequencyParam() is true.
     // `sigmaMultiple` truncates an unbounded envelope at that many standard
     // deviations (a smaller value for the heatmap/search's amplitude-only
@@ -94,7 +94,8 @@ public:
     // Otherwise fills:
     //   loHz, hiHz           -- the band (0 <= loHz < hiHz) outside which the
     //                           response below is negligible (well under
-    //                           float precision relative to its peak);
+    //                           float precision relative to its peak); hiHz
+    //                           may lie above Nyquist, the caller cuts there;
     //   halfSupportSeconds   -- the half-length build() would truncate the
     //                           kernel to at this `sigmaMultiple`, so the
     //                           caller can apply the same zero-padding

@@ -8,6 +8,7 @@
 #include "panel_layout.hpp"
 #include "settle_timer.hpp"
 #include "concurrency_limits.hpp"
+#include "ranges.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -31,7 +32,7 @@
 // below is an index into that registry, not a fixed enum: the app's Space
 // key cycles through whatever's registered (two built-ins, from
 // mother_wavelets.cpp, plus any third-party ones linked in), and every
-// A/D/Z/X/search/scalogram call site drives the selected one generically
+// Z/X/search/scalogram call site drives the selected one generically
 // through the interface.
 
 // A GRID-mode panel is either a line-plot Series (ys/pyramid set -- MORLET
@@ -158,7 +159,7 @@ int main(int argc, char* argv[]) {
 
     // Raw (un-normalized) mono samples, kept around so the wavelet/
     // convolution can be recomputed from the true signal whenever the
-    // wavelet's time-scale changes (A/D below) -- `mono` itself gets
+    // wavelet's shape changes (Z/X/O below) -- `mono` itself gets
     // peak-normalized for display right below and shouldn't be reused for
     // math afterward.
     std::vector<float> monoRaw = mono;
@@ -178,16 +179,16 @@ int main(int argc, char* argv[]) {
     // enveloped cosine) or Mexican Hat (the Ricker wavelet, a Gaussian's
     // negative second derivative) -- and the wavelet has up to two shape
     // parameters plus a display-only gain:
-    //   - horizScale (A/D keys): the wavelet's *scale* in the proper CWT
+    //   - horizScale: the wavelet's *scale* in the proper CWT
     //     sense -- a true dilation psi_s(t) = psi(t/s). For Morlet this
     //     widens the Gaussian envelope (sigmaT = kBaseSigmaSeconds *
     //     horizScale) AND divides the inner sine's frequency by the same
-    //     factor (see dilatedOscillatorF0 below), so the number of cycles
+    //     factor (see dilatedOscillatorF0 in wavelet.hpp), so the number of cycles
     //     under the envelope stays constant; for Mexican Hat it widens the
-    //     same way (sigmaT = kBaseSigmaSeconds * horizScale). D dilates
-    //     (wider), A contracts (narrower) either way. This is also
-    //     the CWT scalogram's Y-axis further down: each row is one
-    //     horizScale.
+    //     same way (sigmaT = kBaseSigmaSeconds * horizScale). No key dials
+    //     it directly: this is the CWT scalogram's Y-axis further down,
+    //     which shows every scale at once and, on hover, any one of them.
+    //     The 'O' search sets it.
     //   - freqScale (Z/X keys): a reference frequency, meaningful for
     //     Morlet only (oscillatorF0 = kMorletF0Hz * freqScale at
     //     horizScale == 1), independent of horizScale, akin to picking a
@@ -196,7 +197,7 @@ int main(int argc, char* argv[]) {
     //     lowers it. Mexican Hat is a fixed shape with no parameter of its
     //     own, so Z/X do nothing while it's active (see the key handler
     //     below).
-    //   Any of A/D, Z/X (Morlet), or a Space family switch requires
+    //   Z/X (Morlet), 'O' or a Space family switch requires
     //   redoing the FFT convolution over the whole recording, so key
     //   presses only set a *target*; the actual recompute is debounced
     //   until the values settle (see kHorizSettleSeconds below), the same
@@ -205,7 +206,8 @@ int main(int argc, char* argv[]) {
     //   family change also restarts the scalogram build (see "CWT
     //   scalogram" below) since either redefines the whole family being
     //   swept; a horizScale-only change doesn't, since the scalogram
-    //   already covers every scale.
+    //   already covers every scale. Neither moves the scalogram's
+    //   frequency range: there, freqScale only sets the cycles per sigma.
     //   - vertGain (W/S keys): a pure display multiplier on the peak-
     //     normalized wavelet curve -- doesn't touch the kernel used for
     //     convolution, so it's applied immediately (no reconvolution) and
@@ -214,58 +216,49 @@ int main(int argc, char* argv[]) {
     constexpr double kMorletCycles      = 5.0;   // cycles-per-sigma baseline, used only to derive...
     constexpr double kBaseSigmaSeconds  = kMorletCycles / kMorletF0Hz; // ...envelope width at horizScale == 1.0
     constexpr double kScaleStep         = 1.15;
-    // kFreqScaleCeilingHz (moved up from its old spot further down, next to
-    // kFreqScaleMax, which still uses it) is "generous headroom for real
-    // audio content" -- reused here for kScaleMin too, rather than a second
-    // independent magic number, since the two used to disagree: kScaleMin
-    // was a bare 0.05 (-> a 400Hz ceiling on the CWT scalogram's *default*
-    // view at freqScale==1), well short of the ~8000Hz Z/X can actually
-    // reach once raised. That's exactly the "50to880chirp.wav's scalogram
-    // getting cut off around 400Hz" bug kFreqScaleMax's own comment already
-    // describes for Z's ceiling -- kScaleMin had the identical bug for the
-    // scalogram's out-of-the-box view, forcing several Z presses before
-    // real-world content (this app's own chirp fixture included) fit on
-    // screen at all. Deriving both off the same real-world target keeps
-    // them from drifting apart again, and means the scalogram is legible
-    // for typical audio the moment a file loads, no Z-mashing required.
-    constexpr double kFreqScaleCeilingHz = 8000.0;
-    constexpr double kScaleMin          = kMorletF0Hz / kFreqScaleCeilingHz, kScaleMax = 20.0;
+    // Every limit below comes from ranges.hpp -- that's the file to edit.
+    //
+    // Z/X's freqScale multiplies kMorletCycles, so its range is the
+    // cycles-per-sigma range over that baseline.
+    constexpr double kFreqScaleMin      = kMinCyclesPerSigma / kMorletCycles;
+    constexpr double kFreqScaleMax      = kMaxCyclesPerSigma / kMorletCycles;
+    static_assert(kFreqScaleMin <= 1.0 && 1.0 <= kFreqScaleMax, "the startup wavelet must be inside the Z/X range");
+    // The scalogram's frequency range: fixed, apart from a low sample rate
+    // pulling the top down. Rows are laid out in Hz between these two and
+    // each row's wavelet is tuned to its Hz (tuneToHz below), so
+    // neither Z/X nor the wavelet family can move either edge. It used to be
+    // the other way round -- a fixed hScale range, whose Hz slid with
+    // freqScale: 16 presses of X took the top from 8000 Hz down to 800, Z
+    // took it past half the sample rate into aliases, and Mexican Hat never
+    // got above 360 Hz.
+    const HzRange hzRange = scalogramHzRange(sampleRate);
+    // Widest hScale any kernel can be built at: kMaxWaveletSeconds as a
+    // multiple of the startup width. The recording's FFT is padded for this
+    // one (see monoRawSpectrum), so nothing may exceed it.
+    constexpr double kMaxKernelScale    = kMaxWaveletSeconds / (2.0 * kWaveletHalfWidthSigmas * kBaseSigmaSeconds);
+    static_assert(kMaxKernelScale >= 1.0, "the startup wavelet must fit in kMaxWaveletSeconds");
 
     // The CWT scalogram's scale axis has two display modes, toggled by 'L'
     // (see heatmapLogAxis below): the classic log(scale) a CWT scalogram
     // conventionally uses (the default) or frequency-linear. Both funnel
-    // through scaleToAxis/axisToScale below, so every other consumer
+    // through hzToAxis/axisToHz below, so every other consumer
     // (resetHeatmapView, the row grid, hover lookups, the texture blit,
     // tick labels, ...) is written once, against whichever mode is
     // currently selected, rather than duplicated per mode.
     //
-    // Logarithmic (the default): log(hScale) directly -- devotes equal
-    // screen space to equal *ratios* of scale (equal octaves), regardless
-    // of how wide [kScaleMin, kScaleMax] itself is (several orders of
-    // magnitude -- 8000x here, sized generously off real audio content's
-    // own frequency range, not off any one recording's actual content --
-    // see kFreqScaleCeilingHz above). This is what default log mode buys
-    // over frequency-linear: a narrowband recording (a test tone, a chirp
-    // confined to a few hundred Hz) still gets a fair share of the screen
-    // regardless of how far that generous ceiling reaches above its actual
-    // content, rather than being squeezed into a sliver at one edge while
-    // the rest of the frame shows nothing but noise-floor color at whatever
-    // frequencies the recording never touches.
+    // Logarithmic (the default): equal screen space for equal *ratios* of
+    // frequency, i.e. every octave gets the same height -- how pitch is
+    // heard, and ten octaves fit between 20 Hz and 20 kHz. A narrowband
+    // recording (a test tone, a chirp confined to a few hundred Hz) still
+    // gets a fair share of the screen rather than being squeezed into a
+    // sliver at one edge.
     //
-    // Frequency-linear: every family's characteristic time width (Morlet's
-    // and Mexican Hat's envelope sigma) scales linearly with hScale by
-    // construction (see dilatedOscillatorF0 above), so 1/hScale tracks effective frequency for any family and
-    // any freqScale uniformly -- freqScale only rescales every row's Hz
-    // label by the same constant factor, it never changes the *shape* of
-    // how hScale maps to frequency. Mapping screen position (and the row
-    // grid) linearly in 1/hScale, not in hScale itself, is what makes a
-    // linear frequency sweep in the recording trace a straight diagonal
-    // across the scalogram -- the way a normal linear-frequency
-    // spectrogram would -- at the cost of exactly the "mostly empty" effect
-    // above whenever the recording's real content doesn't already span
-    // most of [kScaleMin, kScaleMax] itself. Plotting hScale itself
-    // linearly instead of 1/hScale would bow that same sweep into a
-    // hyperbola, since frequency = C/hScale is *not* linear in hScale.
+    // Frequency-linear: position is linear in Hz, so a linear frequency
+    // sweep in the recording traces a straight diagonal across the
+    // scalogram, the way a normal linear-frequency spectrogram would -- at
+    // the cost of the bottom 2 kHz, where most musical notes are, getting a
+    // tenth of the height. (Linear in hScale instead would bow that same
+    // sweep into a hyperbola, since frequency goes as 1/hScale.)
     bool heatmapLogAxis = true; // 'L' toggles -- see the key handler below
 
     // Phase colorway: carrier-relative residual (this project's default,
@@ -277,42 +270,39 @@ int main(int argc, char* argv[]) {
     // magnitude/brightness, only on hue -- see the key handler below.
     bool heatmapAbsolutePhase = false;
 
-    // hScale -> axis position: 0 at kScaleMin (top) ... axisRange() at
-    // kScaleMax (bottom), monotonic increasing either way, so it drops
-    // straight into the same toSX/toWX affine pan/zoom machinery every
-    // other axis here already uses. Thin wrappers around wavelet.hpp's own
-    // scaleToAxis/axisToScale/scaleAxisRange (pure functions, unit-tested
-    // there against synthetic inputs) that just supply this app's
-    // kScaleMin/kScaleMax and read heatmapLogAxis fresh on every call, so
-    // 'L' takes effect immediately without these needing to be rebuilt.
-    auto axisRange = [&]() { return ::scaleAxisRange(kScaleMin, kScaleMax, heatmapLogAxis); };
-    auto scaleToAxis = [&](double s) { return ::scaleToAxis(s, kScaleMin, heatmapLogAxis); };
-    auto axisToScale = [&](double a) { return ::axisToScale(a, kScaleMin, kScaleMax, heatmapLogAxis); };
+    // Scalogram magnitude scale (see CwtNorm in wavelet.hpp): Amplitude
+    // (default) divides each row by its own gain at its reference frequency,
+    // so equally loud tones draw equally bright ridges wherever they sit --
+    // samples/80hz_abrupt_700hz.wav's two halves, at identical amplitude,
+    // come out alike instead of the 700 Hz half ~3x fainter -- and the hover
+    // readout's mag= is the tone's amplitude in sample units. Energy is
+    // pywavelet's unit-L2 convention, flat for white noise. 'N' toggles.
+    // Scalogram only: the CONVOLUTION BAND and AMPLITUDE panels show a
+    // single scale normalized to its own peak, so a per-scale constant
+    // can't change them.
+    bool heatmapAmplitudeNorm = true;
 
-    // freqScale (Z/X) gets its own, much lower floor than horizScale/vertGain
-    // above: the inner sine should be explorable well down into sub-audio
-    // territory (~1Hz) regardless of what kMorletF0Hz itself is.
-    constexpr double kFreqScaleMin       = 1.0 / kMorletF0Hz; // -> 1Hz floor
-    // kFreqScaleMax used to just reuse kScaleMax's value (an unrelated
-    // constant sizing the scale axis's own range), which meant Z's
-    // reachable ceiling silently dropped from ~8800Hz to 400Hz when
-    // kMorletF0Hz was lowered from 440 to 20 for the wavelet panel's own
-    // display simplicity. A Morlet CWT is constant-Q (see
-    // MorletMotherWavelet.CycleCountIsInvariantAcrossHScaleAtFixedFScale in
-    // tests/wavelet_test.cpp), so kMorletF0Hz only sets the wavelet's
-    // cycle-count/resolution tradeoff, not the frequency range it should be
-    // able to reach -- size the ceiling off a real target instead (see
-    // kFreqScaleCeilingHz above, which kScaleMin now shares), so it stays
-    // generous regardless of whatever kMorletF0Hz happens to be.
-    constexpr double kFreqScaleMax       = kFreqScaleCeilingHz / kMorletF0Hz; // -> kFreqScaleCeilingHz Hz ceiling at hScale==1
+    // Hz -> axis position: 0 at hzRange.hi (top) ... axisRange() at
+    // hzRange.lo (bottom), monotonic either way, so it drops straight into
+    // the same toSX/toWX affine pan/zoom machinery every other axis here
+    // already uses. Built on wavelet.hpp's own scaleToAxis/axisToScale/
+    // scaleAxisRange (pure functions, unit-tested there), fed the *relative*
+    // scale hzRange.hi / Hz: 1 at the top edge, whatever the wavelet. They
+    // read heatmapLogAxis fresh on every call, so 'L' takes effect
+    // immediately without these needing to be rebuilt. axisToHz clamps into
+    // hzRange.
+    const double maxRelScale = hzRange.hi / hzRange.lo;
+    auto axisRange = [&]() { return ::scaleAxisRange(1.0, maxRelScale, heatmapLogAxis); };
+    auto hzToAxis  = [&](double hz) { return ::scaleToAxis(hzRange.hi / hz, 1.0, heatmapLogAxis); };
+    auto axisToHz  = [&](double a) { return hzRange.hi / ::axisToScale(a, 1.0, maxRelScale, heatmapLogAxis); };
 
     // One-time forward transform of the whole recording, reused by every
-    // convolution for the rest of the run -- every A/D/Z/X edit, every
+    // convolution for the rest of the run -- every Z/X edit, every
     // heatmap row, every search candidate -- instead of each one redundantly
     // re-transforming the same multi-million-sample signal the way the old
     // convolveSame did on every single call. See SharedSignalSpectrum /
     // convolveShared in wavelet.hpp. Sized for the widest kernel this app
-    // can ever build across *every* family: horizScale == kScaleMax at the
+    // can ever build across *every* family: hScale == kMaxKernelScale at the
     // display kernel's +/-4 sigma, which covers Morlet and Mexican Hat
     // alike (both scale sigmaT = kBaseSigmaSeconds * horizScale);
     // buildEnergyNormalizedKernel's tighter +/-3 sigma, used for the
@@ -323,8 +313,8 @@ int main(int argc, char* argv[]) {
     // wider worst-case kernel is ever added, this must grow to match.
     SharedSignalSpectrum monoRawSpectrum;
     {
-        double maxSigmaT     = kBaseSigmaSeconds * kScaleMax;
-        long   maxHalf       = (long)std::llround(4.0 * maxSigmaT * sampleRate);
+        double maxSigmaT     = kBaseSigmaSeconds * kMaxKernelScale;
+        long   maxHalf       = (long)std::llround(kWaveletHalfWidthSigmas * maxSigmaT * sampleRate);
         // Taper monoRaw's own edges before it's ever convolved against
         // anything: sees a gentle fade-to-silence at the recording's true
         // boundary instead of an abrupt one -- see applyHannEdgeTaper's own
@@ -334,11 +324,11 @@ int main(int argc, char* argv[]) {
         // leave the cached spectrum built from the untapered signal.
         //
         // Deliberately NOT just maxHalf (the widest kernel this app can ever
-        // build, across every family, at kScaleMax -- the UI's most extreme
-        // reachable A/D position, not a typical one): applyHannEdgeTaper
+        // build, across every family, at kMaxKernelScale -- the most
+        // extreme case, not a typical one): applyHannEdgeTaper
         // already clamps its own request to n/2 per edge, and for anything
-        // shorter than 2*maxHalf/sampleRate (~40s at 192kHz -- every fixture
-        // .wav in this repo), that clamp bites immediately and the two
+        // shorter than kMaxWaveletSeconds (every fixture .wav in this
+        // repo), that clamp bites immediately and the two
         // edges' ramps meet exactly at the file's center sample. The
         // "taper" then silently becomes a full-length raised-cosine window
         // over the *entire* recording rather than an edge treatment, which
@@ -354,7 +344,7 @@ int main(int argc, char* argv[]) {
         // Capping to a bounded fraction of the recording instead guarantees
         // a solid, completely untouched core survives on any file length,
         // at the cost of leaving kernels wider than that reduced taper
-        // (still possible via A/D at extreme hScale on a short recording)
+        // (the bottom scalogram rows on a short recording)
         // genuinely boundary-limited -- no amount of edge tapering fixes a
         // kernel wider than the recording itself; that's a hard cone-of-
         // influence limit, not something preprocessing can paper over (see
@@ -380,7 +370,7 @@ int main(int argc, char* argv[]) {
     // below on anything smaller, same as before).
     //
     // Also deliberately leaves at least one core free for the main/render
-    // thread: A/D/Z/X already update the WAVELET panel synchronously and
+    // thread: Z/X already update the WAVELET panel synchronously and
     // instantly (see rebuildWaveletDisplayOnly below), with the actual
     // whole-recording convolution/heatmap rebuild running on its own
     // background thread so keypresses never wait on it directly -- but a
@@ -397,7 +387,7 @@ int main(int argc, char* argv[]) {
     const int kMaxParallelConvolutions = maxParallelConvolutions(std::thread::hardware_concurrency());
 
     double horizScale       = 1.0; // currently-applied CWT scale (envelope width + inverse frequency)
-    double horizScaleTarget = 1.0; // where A/D presses want it (debounced)
+    double horizScaleTarget = 1.0; // where 'O' wants it (debounced), kept under the top frequency on Z/Space
     double freqScale        = 1.0; // currently-applied Morlet reference frequency
     double freqScaleTarget  = 1.0; // where Z/X presses want it (debounced), while family == Morlet
     float  vertGain          = 1.0f;
@@ -435,32 +425,7 @@ int main(int argc, char* argv[]) {
     // forwards to it.
     const WaveletFamilyParams familyParams{sampleRate, kMorletF0Hz, kBaseSigmaSeconds};
 
-    // True CWT dilation: psi_s(t) = psi(t/s), so scaling time by `hScale`
-    // divides frequency by the same factor -- kept as one shared helper so
-    // the single-wavelet panel (rebuildWaveletAndConv), the 'O' search
-    // (evalPeakAmplitude), and every row of the CWT scalogram
-    // (computeHeatmapRow) all build kernels the same, consistent way. Thin
-    // wrapper around wavelet.hpp's own dilatedOscillatorF0 (a pure
-    // function, unit-tested there).
-    auto dilatedOscillatorF0 = [&](double hScale, double fScale) {
-        return ::dilatedOscillatorF0(hScale, fScale, familyParams);
-    };
-
-    // Thin wrapper around wavelet.hpp's own wrapToPi.
-    auto wrapToPi = [](double x) { return ::wrapToPi(x); };
-
     auto familyName = [](int family) { return motherWavelets()[family]->name(); };
-
-    // Family-aware label for the panel/scalogram readouts: an effective
-    // frequency for any family with a shape
-    // parameter (hasFrequencyParam() == true), nothing for one without.
-    // `hScale`/`fScale` are passed explicitly (rather than read from the
-    // live state) so this works for both the live-applied and *Target
-    // readouts, and for the per-row scalogram labels where hScale varies.
-    auto shapeParamLabel = [&](int family, double hScale, double fScale) -> std::string {
-        if (!motherWavelets()[family]->hasFrequencyParam()) return "";
-        return std::format("f0={:.0f}Hz", dilatedOscillatorF0(hScale, fScale));
-    };
 
     // The reference oscillator frequency the PHASE panel measures deviation
     // against (see computeConvResult below). Thin wrapper dispatching
@@ -469,10 +434,30 @@ int main(int argc, char* argv[]) {
         return motherWavelets()[family]->referenceCarrierHz(hScale, fScale, familyParams);
     };
 
+    // The frequency a wavelet sits at, as every readout shows it. Works for
+    // any family: Morlet's carrier, Mexican Hat's spectral peak.
+    auto hzLabel = [&](int family, double hScale, double fScale) -> std::string {
+        const double hz = referenceCarrierHz(family, hScale, fScale);
+        return hz < 10.0 ? std::format("{:.1f}Hz", hz) : std::format("{:.0f}Hz", hz);
+    };
+
+    // Thin wrapper around wavelet.hpp's own tuneWaveletToHz (a pure function,
+    // unit-tested there): the (hScale, fScale) that puts `family` at `hz`
+    // within kMaxKernelScale.
+    auto tuneToHz = [&](int family, double hz, double fScale) {
+        return ::tuneWaveletToHz(*motherWavelets()[family], hz, fScale, kMaxKernelScale, familyParams);
+    };
+
+    // Keeps the live wavelet from going above the scalogram's top frequency
+    // when Z or Space raises its frequency at a given hScale.
+    auto clampWaveletScale = [&](int family, double hScale, double fScale) {
+        return std::clamp(hScale, tuneToHz(family, hzRange.hi, fScale).hScale, kMaxKernelScale);
+    };
+
     // Builds a mother-wavelet kernel for whichever family is requested --
     // dispatches through the registry (mother_wavelet.hpp) rather than a
-    // switch, so every kernel-building call site below (computeConvResult,
-    // rebuildWaveletDisplayOnly, buildEnergyNormalizedKernel, the scalogram
+    // switch, so every kernel-building call site below
+    // (rebuildWaveletDisplayOnly, buildEnergyNormalizedKernel, the scalogram
     // hover overlay) works unchanged for any registered family. `fScale` is
     // the reference-frequency multiplier for families where
     // hasFrequencyParam() is true (freqScale/freqScaleTarget); ignored
@@ -491,22 +476,19 @@ int main(int argc, char* argv[]) {
         return motherWavelets()[family]->build(hScale, fScale, familyParams, sigmaMultiple, sampleRateOverride);
     };
 
-    std::vector<float> morletUnit; // raw kernel at the real sample rate; peak is exactly 1.0 by construction -- the actual FFT convolution kernel, and the reference point convBandMag/Phase's duration and the hover-kernel-overlay's time alignment are measured against
-    // Display-only counterpart of morletUnit, built at 2x the recording's
-    // real sample rate (see buildMotherWavelet's sampleRateOverride) --
-    // the exact same analytic shape at twice the point density, not a
-    // linearly-interpolated stand-in. This, not morletUnit, is what the
-    // WAVELET panel actually draws (via `morlet` below): forced into
-    // line-only mode (see the WAVELET Series entry further down), a
-    // denser point cloud traces the true curve more faithfully than the
-    // real-rate kernel alone would at typical zoom.
+    // The live wavelet's shape, for the WAVELET panel only (peak exactly 1.0
+    // by construction): built at 2x the recording's real sample rate (see
+    // buildMotherWavelet's sampleRateOverride) -- the exact same analytic
+    // shape at twice the point density, not a linearly-interpolated
+    // stand-in. The panel is forced into line-only mode (see the WAVELET
+    // Series entry further down), where a denser point cloud traces the
+    // true curve more faithfully. No convolution uses it: the band comes
+    // from computeConvResult below.
     std::vector<float> morletUnit2x;
     std::vector<float> morlet;     // display copy: morletUnit2x * vertGain
     WaveformPyramid morletPyramid;
     // The Hilbert/quadrature part: morletUnit2x extended to its complex
-    // analytic version (see makeAnalyticWavelet in wavelet.hpp -- the same
-    // construction computeConvResult below uses on the real-rate kernel
-    // before convolving), keeping just the imaginary half. Same length and
+    // analytic version (see makeAnalyticWavelet in wavelet.hpp), keeping just the imaginary half. Same length and
     // sample rate as morletUnit2x by construction (makeAnalyticWavelet's
     // contract: out.size() == in.size()), so it overlays directly on the
     // WAVELET panel using the exact same time axis as `morlet` itself --
@@ -546,37 +528,28 @@ int main(int argc, char* argv[]) {
     std::vector<float> convBandMagNorm, convBandPhaseNorm;
     WaveformPyramid convBandMagNormPyramid, convBandPhaseNormPyramid;
 
-    // The actual math: builds the kernel at the given scale/frequency,
-    // extends it to its complex analytic version (see makeAnalyticWavelet in
-    // wavelet.hpp), and convolves that against the whole recording -- an FFT
-    // over the full recording, so this costs real wall-clock time. Writes
-    // into whatever outUnit/outBandMag/outBandPhase it's given rather than
-    // the live morletUnit/convBandMag/convBandPhase directly, so the same
-    // function serves both the one-off synchronous startup build below and
-    // the background job further down (which writes into staging buffers
-    // instead -- see "Async convolution recompute").
+    // Scalogram rows, the band below and the 'O' search all use wavelets cut
+    // at +/-this many sigma (rather than the +/-4 the on-screen wavelet trace
+    // is drawn to) wherever they build one in the time domain: that only ever
+    // feeds an amplitude estimate, so it's fine to cut the near-zero tail off
+    // earlier. Both built-in families' rows come from their closed-form
+    // response instead, which has no tail to cut (see
+    // computeHeatmapRowBandLimited in wavelet.hpp).
+    constexpr double kAmplitudeKernelSigma = 3.0; // envelope ~1.1% of peak here, vs ~0.03% at 4 sigma (Morlet only)
+
+    // The band is literally one scalogram row, computed by the same function
+    // the scalogram's rows are, so the left panels always agree with the row
+    // being hovered. Energy units, whatever 'N' says: the panels normalize to
+    // their own peak, so a per-row constant can't change them. Writes into
+    // whatever outBandMag/outBandPhase it's given rather than the live
+    // convBandMag/convBandPhase directly, so the same function serves both
+    // the one-off synchronous startup build below and the background jobs
+    // further down (which write into staging buffers instead -- see "Async
+    // convolution recompute").
     auto computeConvResult = [&](int family, double hScale, double fScale,
-                                  std::vector<float>& outUnit,
                                   std::vector<float>& outBandMag, std::vector<float>& outBandPhase) {
-        outUnit = buildMotherWavelet(family, hScale, fScale);
-        std::vector<Complex> analyticUnit = makeAnalyticWavelet(outUnit);
-        std::vector<Complex> c = convolveSharedComplex(monoRawSpectrum, analyticUnit);
-        double carrierHz = referenceCarrierHz(family, hScale, fScale);
-        outBandMag.assign((size_t)kConvBandCols, 0.0f);
-        outBandPhase.assign((size_t)kConvBandCols, 0.0f);
-        size_t n = c.size();
-        for (size_t i = 0; i < n; ++i) {
-            size_t col = std::min((size_t)kConvBandCols - 1, (i * (size_t)kConvBandCols) / std::max(n, (size_t)1));
-            float mag = std::abs(c[i]);
-            if (mag > outBandMag[col]) {
-                // heatmapAbsolutePhase ('H'): see computeHeatmapRow's own
-                // comment in wavelet.hpp for what forcing this to 0 means.
-                double carrierPhase = heatmapAbsolutePhase ? 0.0
-                    : wrapToPi(2.0 * kPi * carrierHz * ((double)i / sampleRate));
-                outBandMag[col] = mag;
-                outBandPhase[col] = (float)wrapToPi((double)std::arg(c[i]) - carrierPhase);
-            }
-        }
+        ::computeHeatmapRow(monoRawSpectrum, *motherWavelets()[family], hScale, fScale, kConvBandCols, familyParams,
+                             kAmplitudeKernelSigma, outBandMag, outBandPhase, heatmapAbsolutePhase, CwtNorm::Energy);
     };
     auto bandPeak = [](const std::vector<float>& mag) {
         float m = 0.0f;
@@ -609,23 +582,11 @@ int main(int argc, char* argv[]) {
         morletHilbert2x.resize(analytic2x.size());
         for (size_t i = 0; i < analytic2x.size(); ++i) morletHilbert2x[i] = analytic2x[i].imag();
     };
-    // Synchronous end-to-end rebuild (kernel + convolution band + pyramid)
-    // -- used only for the one-time initial build below, before the window
-    // (and so the background-thread machinery further down) exists. Every
-    // *subsequent* A/D/Z/X-triggered rebuild goes through requestConvBuild
-    // instead, which runs computeConvResult on a background thread so the
-    // render loop never blocks on it.
-    auto rebuildWaveletAndConv = [&](int family, double hScale, double fScale) {
-        computeConvResult(family, hScale, fScale, morletUnit, convBandMag, convBandPhase);
-        convBandMax = bandPeak(convBandMag);
-        rebuildMorletUnit2x(family, hScale, fScale);
-        applyVertGain();
-    };
-    // Another cheap counterpart, this one for A/D/Z/X: rebuilds just the
+    // Another cheap counterpart, this one for Z/X: rebuilds just the
     // kernel (microseconds, even at the widest scale -- it's the *signal*
     // convolution that costs real time, not generating a few-thousand-sample
     // Gaussian-cosine) and its tiny pyramid, without touching convBandMag/
-    // convBandPhase at all. Called synchronously on every A/D/Z/X press (see
+    // convBandPhase at all. Called synchronously on every Z/X press (see
     // waveletDirty
     // below) so the top panel's wavelet trace tracks the keys instantly
     // instead of sitting frozen on the old shape until the debounced,
@@ -633,36 +594,46 @@ int main(int argc, char* argv[]) {
     // editing the basis function feel like it was blocking on the
     // convolution/heatmap, even though input handling itself never blocked.
     auto rebuildWaveletDisplayOnly = [&](int family, double hScale, double fScale) {
-        morletUnit = buildMotherWavelet(family, hScale, fScale);
         rebuildMorletUnit2x(family, hScale, fScale);
         applyVertGain();
+    };
+    // Synchronous end-to-end rebuild (kernel + convolution band + pyramid)
+    // -- used only for the one-time initial build below, before the window
+    // (and so the background-thread machinery further down) exists. Every
+    // *subsequent* Z/X-triggered rebuild goes through requestConvBuild
+    // instead, which runs computeConvResult on a background thread so the
+    // render loop never blocks on it.
+    auto rebuildWaveletAndConv = [&](int family, double hScale, double fScale) {
+        computeConvResult(family, hScale, fScale, convBandMag, convBandPhase);
+        convBandMax = bandPeak(convBandMag);
+        rebuildWaveletDisplayOnly(family, hScale, fScale);
     };
     rebuildWaveletAndConv(waveletFamily, horizScale, freqScale);
 
     // ── Async convolution recompute ─────────────────────────────────────────────
-    // A/D/Z/X change the wavelet's shape, which needs a fresh FFT
+    // Z/X change the wavelet's shape, which needs a fresh FFT
     // convolution over the *entire* recording -- real wall-clock time (up
     // to ~1s at the widest scales). Running that on the main thread would
     // freeze panning/zooming/further key presses for however long it takes,
     // so every post-startup rebuild instead runs on a background thread:
     // the job below writes into its own staging buffers, and the main loop
-    // only swaps them into the live morletUnit/convBandMag/convBandPhase
+    // only swaps them into the live convBandMag/convBandPhase
     // once fully written (see convBuildReady's poll further down) -- so
     // there's never concurrent access to the same memory between the two
     // threads.
     std::atomic<bool> convBuildBusy{false};
     std::atomic<bool> convBuildReady{false};
     std::thread        convBuildThread;
-    std::vector<float> convStagingUnit, convStagingBandMag, convStagingBandPhase;
+    std::vector<float> convStagingBandMag, convStagingBandPhase;
     float               convStagingBandMax = 0.0f;
     double convBuildH = horizScale, convBuildF = freqScale; // params the in-flight/finished build used
     int convBuildFamily = waveletFamily;
-    bool   convBuildPending = false; // a newer A/D/Z/X request landed while convBuildBusy
+    bool   convBuildPending = false; // a newer Z/X request landed while convBuildBusy
     double convPendingH = horizScale, convPendingF = freqScale;
     int convPendingFamily = waveletFamily;
 
     auto convBuildJob = [&](int family, double hScale, double fScale) {
-        computeConvResult(family, hScale, fScale, convStagingUnit, convStagingBandMag, convStagingBandPhase);
+        computeConvResult(family, hScale, fScale, convStagingBandMag, convStagingBandPhase);
         convStagingBandMax = bandPeak(convStagingBandMag);
         convBuildReady = true; // publish -- must be the last write
     };
@@ -688,24 +659,24 @@ int main(int argc, char* argv[]) {
     // Hovering the scalogram already reads back a (time, scale) cell and
     // overlays that scale's raw *kernel* shape on the wavelet panel, both
     // cheap (an array lookup; a few thousand samples with no convolution --
-    // see scaleAtCursor's use further down). What it doesn't show is what
+    // see tuningAtCursor's use further down). What it doesn't show is what
     // the recording actually looks like convolved against that hovered
     // scale -- a real full-recording FFT convolution, same cost class as
-    // requestConvBuild's A/D/Z/X-triggered recompute (up to ~1s at the
-    // widest scales). scaleAtCursor is driven directly and continuously off
-    // raw mouse position (no A/D-style grid stepping, see its own comment),
+    // requestConvBuild's Z/X-triggered recompute (up to ~1s at the
+    // widest scales). tuningAtCursor is driven directly and continuously off
+    // raw mouse position (no grid stepping, see its own comment),
     // so kicking off a build on literally every mouse-move would swamp the
     // background thread with work it immediately discards -- this debounces
-    // the same way the A/D/Z/X path does (kHoverSettleSeconds, deliberately
+    // the same way the Z/X path does (kHoverSettleSeconds, deliberately
     // much shorter than kHorizSettleSeconds since a hover build is
     // speculative/exploratory, not a committed edit) and runs on its own
     // background thread + staging buffer, polled the same way. While
     // hovering with a ready result, this replaces what the CONVOLUTION BAND
     // panel shows; moving off the scalogram reverts it to the normal
-    // A/D-dialed convBandMag/convBandPhase -- see the scalogram-hover block
+    // live convBandMag/convBandPhase -- see the scalogram-hover block
     // further down for both the request/poll and the band-source swap.
     constexpr double kHoverSettleSeconds = 0.15;
-    // Relative tolerance below which a new scaleAtCursor isn't worth a
+    // Relative tolerance below which a new tuningAtCursor isn't worth a
     // fresh build -- keeps a barely-jittering mouse from endlessly
     // re-triggering the settle timer instead of ever actually firing it.
     constexpr double kHoverScaleEpsilon = 1e-3;
@@ -714,45 +685,50 @@ int main(int argc, char* argv[]) {
     std::thread        hoverConvBuildThread;
     std::vector<float> hoverConvStagingBandMag, hoverConvStagingBandPhase;
     float               hoverConvStagingBandMax = 0.0f;
-    double        hoverConvBuildH      = -1.0; // hScale the in-flight/finished build used; -1 = none yet
+    WaveletTuning hoverConvBuildTuning{-1.0, -1.0}; // what the in-flight/finished build used; -1 = none yet
     int hoverConvBuildFamily = waveletFamily;
     bool          hoverConvBuildPending = false;
-    double        hoverConvPendingH      = 1.0;
+    WaveletTuning hoverConvPendingTuning{1.0, 1.0};
     int hoverConvPendingFamily = waveletFamily;
 
     std::vector<float> hoverConvBandMag, hoverConvBandPhase; // live result, once ready
     float hoverConvBandMax = 0.0f;
-    double hoverConvLiveH = -1.0; // hScale hoverConvBandMag/Phase actually reflect; -1 = nothing ready yet
+    WaveletTuning hoverConvLiveTuning{-1.0, -1.0}; // what hoverConvBandMag/Phase actually reflect; -1 = nothing ready yet
+    // Both halves matter: along the rows where kMaxWaveletSeconds bites,
+    // hScale is the same for every row and only fScale tells them apart.
+    auto sameTuning = [](WaveletTuning a, WaveletTuning b) {
+        return std::fabs(a.hScale - b.hScale) <= a.hScale * kHoverScaleEpsilon
+            && std::fabs(a.fScale - b.fScale) <= a.fScale * kHoverScaleEpsilon;
+    };
 
     // Whether the CONVOLUTION BAND panel's texture needs a re-upload before
     // it's next drawn -- set whenever the data actually feeding it changes:
-    // a live (A/D/Z/X-dialed) band rebuild landing while it's the one shown,
+    // a live (Z/X-dialed) band rebuild landing while it's the one shown,
     // a hover band rebuild landing while *that's* the one shown, or the
     // live/hover source itself switching (see the scalogram-hover block
-    // further down). bandShown/bandShownH mirror which source and (if
-    // hovering) which hScale were last uploaded, so switching back to an
+    // further down). bandShown/bandShownTuning mirror which source and (if
+    // hovering) which wavelet were last uploaded, so switching back to an
     // already-uploaded state doesn't force a redundant re-upload.
     bool   convBandTexDirty = true; // true so the very first frame uploads it
     bool   bandShown        = false;
-    double bandShownH       = -1.0;
+    WaveletTuning bandShownTuning{-1.0, -1.0};
 
-    auto hoverConvBuildJob = [&](int family, double hScale) {
-        std::vector<float> unit; // discarded -- only the convolution band itself is shown
-        computeConvResult(family, hScale, freqScale, unit, hoverConvStagingBandMag, hoverConvStagingBandPhase);
+    auto hoverConvBuildJob = [&](int family, WaveletTuning tuning) {
+        computeConvResult(family, tuning.hScale, tuning.fScale, hoverConvStagingBandMag, hoverConvStagingBandPhase);
         hoverConvStagingBandMax = bandPeak(hoverConvStagingBandMag);
         hoverConvBuildReady = true; // publish -- must be the last write
     };
-    auto requestHoverConvBuild = [&](int family, double hScale) {
+    auto requestHoverConvBuild = [&](int family, WaveletTuning tuning) {
         if (hoverConvBuildBusy.load()) {
             hoverConvBuildPending  = true;
-            hoverConvPendingFamily = family; hoverConvPendingH = hScale;
+            hoverConvPendingFamily = family; hoverConvPendingTuning = tuning;
             return;
         }
         if (hoverConvBuildThread.joinable()) hoverConvBuildThread.join(); // reap the previous (already-finished) thread
         hoverConvBuildBusy   = true;
         hoverConvBuildReady  = false;
-        hoverConvBuildFamily = family; hoverConvBuildH = hScale;
-        hoverConvBuildThread = std::thread(hoverConvBuildJob, family, hScale);
+        hoverConvBuildFamily = family; hoverConvBuildTuning = tuning;
+        hoverConvBuildThread = std::thread(hoverConvBuildJob, family, tuning);
     };
 
     // Builds the dilated kernel at (hScale, fScale) and energy-normalizes it
@@ -765,40 +741,28 @@ int main(int argc, char* argv[]) {
     // content, not just window length -- the same reason the standard CWT
     // scales wavelets by 1/sqrt(scale). Shared by the 'O' search
     // (evalPeakAmplitude) and every row of the scalogram (computeHeatmapRow)
-    // below; the *display* kernel (morletUnit) deliberately stays peak-
+    // below; the *display* kernel (morletUnit2x) deliberately stays peak-
     // normalized instead, since that's what makes the top panel's wavelet
     // trace comparable across scales by eye.
-    // Truncated at +/-kAmplitudeKernelSigma (rather than
-    // makeMorletMotherWavelet's default +/-4) standard deviations: this
-    // kernel only ever feeds an amplitude estimate (peak |conv| for the 'O'
-    // search, max |conv| per bin for the heatmap), never the on-screen
-    // wavelet trace, so it's fine to cut the near-zero tail off earlier.
-    // convolveShared's transform length is fixed by monoRawSpectrum (sized
-    // for the *widest* kernel, see its construction above), so a shorter
-    // kernel here doesn't shrink the FFT itself -- it just means less to
-    // build and zero-copy into the padded buffer, in the two places this
-    // kernel gets rebuilt over and over (every heatmap row, every search
-    // candidate).
-    constexpr double kAmplitudeKernelSigma = 3.0; // envelope ~1.1% of peak here, vs ~0.03% at 4 sigma (Morlet only)
     // Thin wrapper around wavelet.hpp's own buildEnergyNormalizedKernel (a
     // pure function, unit-tested there).
     auto buildEnergyNormalizedKernel = [&](int family, double hScale, double fScale) {
         return ::buildEnergyNormalizedKernel(*motherWavelets()[family], hScale, fScale, familyParams, kAmplitudeKernelSigma);
     };
 
-    // Used by the CWT scalogram's row scale grid further down -- spaced
-    // evenly in whichever axis mode is currently selected (via
-    // scaleToAxis/axisToScale, see their comment above and heatmapLogAxis),
-    // matching the scalogram's own Y-axis (see resetHeatmapView) so row
-    // density tracks screen density 1:1. Rebuilt (via startHeatmapBuild)
-    // every time 'L' toggles the mode, same as any other axis-redefining
-    // change -- see the key handler.
-    auto buildLinearGrid = [&](double lo, double hi, int n) {
-        std::vector<double> out;
-        if (n <= 1) { out.push_back(lo); return out; }
-        double axisLo = scaleToAxis(lo), axisHi = scaleToAxis(hi);
-        for (int i = 0; i < n; ++i)
-            out.push_back(axisToScale(axisLo + (axisHi - axisLo) * (double)i / (double)(n - 1)));
+    // The scalogram's row -> wavelet tuning grid for `family` tuned to `fScale`: rows
+    // evenly spaced between the two fixed edges of hzRange in whichever axis
+    // mode is currently selected (via hzToAxis/axisToHz, see their comment
+    // above and heatmapLogAxis), matching the scalogram's own Y-axis (see
+    // resetHeatmapView) so row density tracks screen density 1:1. Rebuilt
+    // for every build, since 'L', Z/X, Space and the row count all change it.
+    auto buildRowTunings = [&](int rows, int family, double fScale) {
+        std::vector<WaveletTuning> out;
+        out.reserve((size_t)rows);
+        for (int r = 0; r < rows; ++r) {
+            const double axisPos = rows > 1 ? axisRange() * (double)r / (double)(rows - 1) : 0.0;
+            out.push_back(tuneToHz(family, axisToHz(axisPos), fScale));
+        }
         return out;
     };
 
@@ -830,6 +794,11 @@ int main(int argc, char* argv[]) {
     bool   searching          = false; // true for exactly one rendered frame before the blocking search below
     bool   searchNeedsRun     = false; // consumed right after the next present (see main loop)
     double searchBestH = 1.0, searchBestF = 1.0, searchBestPeak = -1.0;
+    // searchBestPeak in the scalogram's current units (heatmapAmplitudeNorm):
+    // the search always scores with energy-normalized kernels, so in
+    // amplitude mode its peak is divided by the winning scale's gain before
+    // it's shown or used to seed the scalogram's brightness.
+    double searchBestPeakShown = -1.0;
     Uint64 searchResultUntilTick = 0; // result banner shown until this tick
     // Set right after a search completes, to whatever heatmapMax the
     // *next* startHeatmapBuild() call (fired from the settle block below,
@@ -844,20 +813,20 @@ int main(int argc, char* argv[]) {
     // searchBestH/searchBestF/searchBestPeak. Deliberately doesn't apply it
     // (setting horizScaleTarget etc. needs waveletDirty/now, declared later
     // in main() than this lambda) -- the main loop's call site does that
-    // right after, exactly like a manual A/D/Z/X press would.
+    // right after, exactly like a manual Z/X press would.
     //
     // `morletFixedHScale` is only consulted for Morlet (see hasH below) --
     // the call site computes it from the *live heatmap's own global peak*,
-    // not from whatever horizScale A/D currently happens to be dialed to.
-    // Early versions of this fixed horizScale at the live A/D value
+    // not from whatever horizScale the live wavelet currently has.
+    // Early versions of this fixed horizScale at the live value
     // instead, which quietly assumed the user had already eyeballed the
-    // scalogram and dialed A/D to match before pressing O -- skip that
+    // scalogram and dialed the scale to match before pressing O -- skip that
     // step (e.g. press O right after loading a new file, still at the
     // default 1.0x) and the search would dutifully optimize freqScale
     // against a scale that has no real resonance anywhere near it,
     // producing a "best" fit that's actually meaningless. The heatmap
     // already swept every scale to build itself; reusing its own winner
-    // is both cheaper and strictly more informed than trusting A/D.
+    // is both cheaper and strictly more informed.
     auto runSearchParallel = [&](double morletFixedHScale) {
         int family = waveletFamily; // snapshot -- search is a single blocking call, family won't change mid-call
         // Mexican Hat has no shape parameter, so its search only sweeps
@@ -866,20 +835,32 @@ int main(int argc, char* argv[]) {
         // passed here.
         //
         // Morlet is the opposite case: its horizScale axis is exactly the
-        // CWT scalogram's own Y-axis, which already sweeps every scale in
-        // [kScaleMin, kScaleMax] continuously -- searching it again here
+        // CWT scalogram's own Y-axis, which already sweeps it
+        // continuously -- searching it again here
         // would just be re-deriving what the scalogram already shows.
         // hasH=false fixes horizScale at morletFixedHScale (see the call
         // site) and lets the search spend its whole budget on freqScale
         // (Z/X) instead, which has no such continuous readout anywhere
         // else in the app.
         bool hasH = family != kMorletFamily;
-        double hLo = hasH ? kScaleMin : morletFixedHScale;
-        double hHi = hasH ? kScaleMax : morletFixedHScale;
+        //
+        // Either way the search stays inside the scalogram's own frequency
+        // range. Morlet's fixed scale is first pinned to where that range
+        // and the Z/X range overlap: it can come from outside if Space was
+        // pressed and the scalogram on screen is still the other family's.
+        double hLo = tuneToHz(family, hzRange.hi, hasH ? 1.0 : kFreqScaleMin).hScale;
+        double hHi = tuneToHz(family, hzRange.lo, hasH ? 1.0 : kFreqScaleMax).hScale;
+        double fLo = kFreqScaleMin, fHi = kFreqScaleMax;
+        if (!hasH) {
+            hLo = hHi = std::clamp(morletFixedHScale, hLo, hHi);
+            const double hzAtUnitFScale = referenceCarrierHz(family, hLo, 1.0);
+            fLo = std::clamp(hzRange.lo / hzAtUnitFScale, kFreqScaleMin, kFreqScaleMax);
+            fHi = std::clamp(hzRange.hi / hzAtUnitFScale, kFreqScaleMin, kFreqScaleMax);
+        }
         auto buildKernel = [&](double h, double f) { return buildEnergyNormalizedKernel(family, h, f); };
         SearchResult result = runPeakAmplitudeSearch(
             monoRawSpectrum, buildKernel, hLo, hHi, kSearchCoarseH, hasH,
-            kFreqScaleMin, kFreqScaleMax, kSearchCoarseF,
+            fLo, fHi, kSearchCoarseF,
             /*hasF=*/motherWavelets()[family]->hasFrequencyParam(),
             kSearchTopK, kScaleStep, kSearchPatternMaxIters, kSearchPatternMinStep, kMaxParallelConvolutions);
         searchBestH    = result.h;
@@ -888,14 +869,14 @@ int main(int argc, char* argv[]) {
     };
 
     // ── CWT scalogram (right-half heatmap) ──────────────────────────────────────
-    // A proper continuous wavelet transform: kHeatmapRowsFine scales,
-    // linearly spaced across [kScaleMin, kScaleMax] -- the same axis A/D now
-    // dilates along (see dilatedOscillatorF0 above) -- each convolved
+    // A proper continuous wavelet transform: kHeatmapRowsFine scales, evenly
+    // spaced along the Y axis between the fixed edges of hzRange (see
+    // buildRowTunings) -- each convolved
     // against the whole recording at the current freqScale (Z/X's reference
     // frequency), then binned down to kHeatmapColsFine time columns (max
     // |amplitude| per bin, the same envelope idea the waveform panels' own
-    // column binning uses). Row 0 = kScaleMin (narrowest/highest-frequency),
-    // last row = kScaleMax.
+    // column binning uses). Row 0 = hzRange.hi (narrowest wavelet), last row
+    // = hzRange.lo.
     //
     // kHeatmapRowsFine/kHeatmapColsFine target "pixel-per-pixel": one row
     // per on-screen pixel of the heatmap panel's height, one column per
@@ -971,7 +952,7 @@ int main(int argc, char* argv[]) {
     // heatmapFreqScale below already use.
     int heatmapBuiltRows = kHeatmapRowsFine, heatmapBuiltCols = kHeatmapColsFine;
 
-    std::vector<double> heatmapScales = buildLinearGrid(kScaleMin, kScaleMax, kHeatmapRowsFine);
+    std::vector<WaveletTuning> heatmapTunings = buildRowTunings(kHeatmapRowsFine, waveletFamily, freqScale);
     std::vector<float>  heatmap((size_t)kHeatmapRowsFine * kHeatmapColsFine, 0.0f); // row-major (live, main-thread-only)
     // Carrier-relative phase *residual* (radians, [-pi,pi]) of whichever
     // sample in each bin produced `heatmap`'s magnitude there -- not raw
@@ -1054,8 +1035,8 @@ int main(int argc, char* argv[]) {
     // see buildEnergyNormalizedKernel).
     //
     // outPhase is a *residual*, not raw arg(c[i]) -- exactly the same
-    // "carrier-relative" trick computeConvResult already uses for the
-    // CONVOLUTION/PHASE panels (see its comment above): raw instantaneous
+    // "carrier-relative" convention the CONVOLUTION/PHASE panels show,
+    // since computeConvResult above is one such row: raw instantaneous
     // phase wraps through its whole range every single carrier cycle, so at
     // this row's own oscillatorF0 that's potentially many full wraps
     // between one binned column and the next, coloring even a rock-solid,
@@ -1069,18 +1050,17 @@ int main(int argc, char* argv[]) {
     // frequency makes it drift.
     // Called concurrently (one call per row, via TBB) by the background
     // build job below, so it must not touch anything outside its own
-    // outMag/outPhase/local temps -- it doesn't: buildEnergyNormalizedKernel
-    // and convolveSharedComplex each just build and return their own local
-    // vectors (convolveSharedComplex only *reads* the shared
-    // monoRawSpectrum, concurrently, from every row -- see its comment in
-    // wavelet.hpp).
+    // outMag/outPhase/local temps -- it doesn't: its scratch is thread_local
+    // or local, and the shared monoRawSpectrum is only *read*, concurrently,
+    // from every row.
     // Thin wrapper around wavelet.hpp's own computeHeatmapRow (a pure
     // function of its explicit arguments, unit-tested there against
     // synthetic signals -- see ComputeHeatmapRow.* in wavelet_test.cpp).
     auto computeHeatmapRow = [&](int family, double hScale, double fScale, int cols,
                                   std::vector<float>& outMag, std::vector<float>& outPhase) {
         ::computeHeatmapRow(monoRawSpectrum, *motherWavelets()[family], hScale, fScale, cols, familyParams,
-                             kAmplitudeKernelSigma, outMag, outPhase, heatmapAbsolutePhase);
+                             kAmplitudeKernelSigma, outMag, outPhase, heatmapAbsolutePhase,
+                             heatmapAmplitudeNorm ? CwtNorm::Amplitude : CwtNorm::Energy);
     };
 
     // ── Async scalogram build ────────────────────────────────────────────────
@@ -1153,15 +1133,6 @@ int main(int argc, char* argv[]) {
     // startHeatmapBuild's own comment on why a plain 0 start makes the
     // *early* part of a rebuild look actively wrong, not just incomplete.
     auto beginHeatmapBuild = [&](int rows, int cols, float maxSeed = 0.0f) {
-        // heatmapScales maps row index -> scale, which depends on the row
-        // *count* (linearly spaced across [kScaleMin, kScaleMax] over
-        // however many rows there are) -- now that the fine target tracks
-        // the window's own pixel-per-pixel size rather than one fixed
-        // constant, that count can change build to build (a coarse/fine F6
-        // toggle always did; a resize-driven fine retarget now can too), so
-        // this has to be rebuilt whenever it does, not just computed once
-        // up front.
-        if ((int)heatmapScales.size() != rows) heatmapScales = buildLinearGrid(kScaleMin, kScaleMax, rows);
         // Grow (never shrink) heatmapRowReady if this build's row count is
         // the largest seen yet -- see its own declaration for why it can't
         // just be freshly re-assign()'d like heatmapStaging every build.
@@ -1253,7 +1224,7 @@ int main(int argc, char* argv[]) {
     // job's own view of its target dims can't change out from under it --
     // heatmapMode may already have changed again by the time this runs; see
     // heatmapBuiltRows/Cols's comment above.
-    auto heatmapBuildJob = [&](int family, double fScale, int rows, int cols, uint64_t myGen) {
+    auto heatmapBuildJob = [&](int family, int rows, int cols, uint64_t myGen) {
         SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW); // see LowPriorityObserver's comment above
         // Re-sized here (not just at declaration) since a previous build
         // may have targeted different dims -- safe to touch from this
@@ -1279,7 +1250,7 @@ int main(int argc, char* argv[]) {
                 if (shuttingDown.load(std::memory_order_relaxed)) return;
                 if (heatmapBuildGeneration.load(std::memory_order_relaxed) != myGen) return;
                 std::vector<float> mag, phase;
-                computeHeatmapRow(family, heatmapScales[r], fScale, cols, mag, phase);
+                computeHeatmapRow(family, heatmapTunings[r].hScale, heatmapTunings[r].fScale, cols, mag, phase);
                 float* dstRow      = &heatmapStaging[(size_t)r * cols];
                 float* dstPhaseRow = &heatmapPhaseStaging[(size_t)r * cols];
                 float rowMax = 0.0f;
@@ -1296,9 +1267,9 @@ int main(int argc, char* argv[]) {
     };
     // Requests a rebuild -- called once at startup, whenever freqScale (Z/X)
     // changes (that redefines the whole wavelet family being swept), and
-    // whenever F6/F7/F8 change heatmapMode. A horizScale (A/D)-only change
-    // doesn't call this: the scalogram already covers every scale, so A/D
-    // just moves where you are on it. If a build is already in flight, this
+    // whenever F6/F7/F8 change heatmapMode. A horizScale-only change
+    // doesn't call this: the scalogram already covers every scale, so it
+    // has nothing to redo. If a build is already in flight, this
     // just remembers the newer target so the poll below launches it
     // immediately once the current one finishes (same coalescing idea as
     // requestConvBuild).
@@ -1341,13 +1312,13 @@ int main(int argc, char* argv[]) {
             return;
         }
         if (heatmapThread.joinable()) heatmapThread.join(); // reap the previous (already-finished) thread
-        heatmapScales = buildLinearGrid(kScaleMin, kScaleMax, targetRows); // must match targetRows before the job reads it
+        heatmapTunings = buildRowTunings(targetRows, waveletFamily, freqScale); // must match the job's own rows/family/fScale before it reads it
         heatmapBuiltRows = targetRows;
         heatmapBuiltCols = targetCols;
         beginHeatmapBuild(targetRows, targetCols, maxSeed);
         heatmapBuildBusy  = true;
         heatmapBuildReady = false;
-        heatmapThread = std::thread(heatmapBuildJob, waveletFamily, freqScale, targetRows, targetCols, myGen);
+        heatmapThread = std::thread(heatmapBuildJob, waveletFamily, targetRows, targetCols, myGen);
     };
     // Deliberately NOT called here: at this point in startup,
     // kHeatmapRowsFine/kHeatmapColsFine are still the raw placeholder from
@@ -1487,15 +1458,15 @@ int main(int argc, char* argv[]) {
     };
     resetView();
 
-    // Fits panXW/scaleXW to morletUnit's current duration, centering it in
-    // the wavelet panel -- called synchronously on every A/D/Z/X/Space press
-    // (right after rebuildWaveletDisplayOnly, which updates morletUnit
-    // itself first) and once more, as a safety net, whenever the debounced
+    // Fits panXW/scaleXW to morletUnit2x's current duration, centering it in
+    // the wavelet panel -- called synchronously on every Z/X/Space press
+    // (right after rebuildWaveletDisplayOnly, which updates
+    // morletUnit2x itself first) and once more, as a safety net, whenever the debounced
     // background rebuild of the same shape lands (see the convBuildReady
     // poll below), so the mother wavelet stays centered through every shape
     // change rather than only ones that happen to change the sample count.
     auto resetWaveletView = [&]() {
-        double waveletDuration = (double)morletUnit.size() / sampleRate;
+        double waveletDuration = (double)morletUnit2x.size() / (sampleRate * 2.0);
         scaleXW = (float)(winW - 100) / (float)std::max(waveletDuration, 1e-6);
         panXW   = 50.0f;
         tScaleXW = scaleXW; tPanXW = panXW;
@@ -1504,15 +1475,15 @@ int main(int argc, char* argv[]) {
 
     // Independent vertical (scale) pan/zoom for the CWT scalogram, in
     // whichever axis mode is currently selected (see heatmapLogAxis):
-    // screenY = panYH + scaleToAxis(scale) * scaleYH (see scaleToAxis/
-    // axisToScale/axisRange above). Lets the scalogram's Y-axis be
+    // screenY = panYH + hzToAxis(hz) * scaleYH (see hzToAxis/axisToHz/
+    // axisRange above). Lets the scalogram's Y-axis be
     // scrolled/zoomed into a sub-range of scales, same "own axis" idea as
     // scaleXW/panXW above but vertical.
     float scaleYH, panYH;
     float tScaleYH, tPanYH;
     auto resetHeatmapView = [&]() {
         scaleYH = (float)winH / (float)std::max(axisRange(), 1e-6);
-        panYH   = -(float)scaleToAxis(kScaleMin) * scaleYH; // scaleToAxis(kScaleMin) == 0 -> y=0 (top)
+        panYH   = -(float)hzToAxis(hzRange.hi) * scaleYH; // hzToAxis(hzRange.hi) == 0 -> y=0 (top)
         tScaleYH = scaleYH; tPanYH = panYH;
     };
     resetHeatmapView();
@@ -1540,7 +1511,7 @@ int main(int argc, char* argv[]) {
     Uint64 lastTick = SDL_GetPerformanceCounter();
     bool showHelp = false; // toggled via F1
 
-    // Debounce state for the wavelet's shape parameters (A/D envelope width,
+    // Debounce state for the wavelet's shape parameters (envelope width,
     // Z/X inner frequency): each press only updates its target and stamps
     // the tick it happened at; the actual (expensive, whole-recording)
     // recompute fires once no new press of either kind has landed for
@@ -1574,10 +1545,10 @@ int main(int argc, char* argv[]) {
     constexpr double  kHeatmapSettleSeconds = 1.0;
 
     // Hover-convolution debounce state (see kHoverSettleSeconds above) --
-    // hoverConvTargetH/hoverConvChangeTick track scaleAtCursor the same way
+    // hoverConvTarget/hoverConvChangeTick track tuningAtCursor the same way
     // waveletDirty/waveletChangeTick track horizScaleTarget; both settle
     // checks live in the main loop below.
-    double hoverConvTargetH    = 1.0;
+    WaveletTuning hoverConvTarget{1.0, 1.0};
     Uint64 hoverConvChangeTick = 0;
 
     // "Press F1 for help" flashes at the top of the screen for 2.5s on startup.
@@ -1965,6 +1936,7 @@ int main(int argc, char* argv[]) {
                     // Z/X press, so it goes through the same debounced
                     // rebuild path.
                     waveletFamily = (waveletFamily + 1) % (int)motherWavelets().size();
+                    horizScaleTarget = clampWaveletScale(waveletFamily, horizScaleTarget, freqScaleTarget);
                     waveletDirty = true;
                     waveletChangeTick = now;
                     rebuildWaveletDisplayOnly(waveletFamily, horizScaleTarget, freqScaleTarget);
@@ -1982,28 +1954,13 @@ int main(int argc, char* argv[]) {
                     heatmapGammaLevel = (int)(ev.key.key - SDLK_1) + 1;
                     heatmapTexDirty = true; // nothing else marks the texture dirty on a gamma-only change
                     break;
-                case SDLK_A:
-                    horizScaleTarget = std::clamp(horizScaleTarget / kScaleStep, kScaleMin, kScaleMax);
-                    waveletDirty = true;
-                    waveletChangeTick = now;
-                    rebuildWaveletDisplayOnly(waveletFamily, horizScaleTarget, freqScaleTarget);
-                    hiResValid = false; // freshly rebuilt kernel must redraw next frame, not wait for a pan/zoom or the debounced conv build to invalidate the cache
-                    resetWaveletView(); // keep the mother wavelet centered through every shape change
-                    break;
-                case SDLK_D:
-                    horizScaleTarget = std::clamp(horizScaleTarget * kScaleStep, kScaleMin, kScaleMax);
-                    waveletDirty = true;
-                    waveletChangeTick = now;
-                    rebuildWaveletDisplayOnly(waveletFamily, horizScaleTarget, freqScaleTarget);
-                    hiResValid = false; // freshly rebuilt kernel must redraw next frame, not wait for a pan/zoom or the debounced conv build to invalidate the cache
-                    resetWaveletView(); // keep the mother wavelet centered through every shape change
-                    break;
                 case SDLK_Z:
                     // Only families with a reference-frequency shape
                     // parameter (Morlet) respond -- Mexican Hat is a fixed
                     // shape, so Z/X do nothing while it's active.
                     if (motherWavelets()[waveletFamily]->hasFrequencyParam()) {
                         freqScaleTarget = std::clamp(freqScaleTarget * kScaleStep, kFreqScaleMin, kFreqScaleMax);
+                        horizScaleTarget = clampWaveletScale(waveletFamily, horizScaleTarget, freqScaleTarget);
                         waveletDirty = true;
                         waveletChangeTick = now;
                         rebuildWaveletDisplayOnly(waveletFamily, horizScaleTarget, freqScaleTarget);
@@ -2015,6 +1972,7 @@ int main(int argc, char* argv[]) {
                     // See SDLK_Z.
                     if (motherWavelets()[waveletFamily]->hasFrequencyParam()) {
                         freqScaleTarget = std::clamp(freqScaleTarget / kScaleStep, kFreqScaleMin, kFreqScaleMax);
+                        horizScaleTarget = clampWaveletScale(waveletFamily, horizScaleTarget, freqScaleTarget);
                         waveletDirty = true;
                         waveletChangeTick = now;
                         rebuildWaveletDisplayOnly(waveletFamily, horizScaleTarget, freqScaleTarget);
@@ -2023,12 +1981,12 @@ int main(int argc, char* argv[]) {
                     }
                     break;
                 case SDLK_W:
-                    vertGain = std::clamp(vertGain * (float)kScaleStep, (float)kScaleMin, (float)kScaleMax);
+                    vertGain = std::clamp(vertGain * (float)kScaleStep, kMinDisplayGain, kMaxDisplayGain);
                     applyVertGain();
                     hiResValid = false;
                     break;
                 case SDLK_S:
-                    vertGain = std::clamp(vertGain / (float)kScaleStep, (float)kScaleMin, (float)kScaleMax);
+                    vertGain = std::clamp(vertGain / (float)kScaleStep, kMinDisplayGain, kMaxDisplayGain);
                     applyVertGain();
                     hiResValid = false;
                     break;
@@ -2080,7 +2038,7 @@ int main(int argc, char* argv[]) {
                     // no resetHeatmapView; both panels still need their
                     // phase actually recomputed under the new convention
                     // though, so this fires the same background rebuild
-                    // calls (startHeatmapBuild/requestConvBuild) the A/D/Z/X
+                    // calls (startHeatmapBuild/requestConvBuild) the Z/X
                     // settle path eventually makes -- called directly here,
                     // not debounced, since a discrete on/off flip (unlike a
                     // continuously-adjustable shape parameter) has nothing
@@ -2088,6 +2046,17 @@ int main(int argc, char* argv[]) {
                     heatmapAbsolutePhase = !heatmapAbsolutePhase;
                     startHeatmapBuild();
                     requestConvBuild(waveletFamily, horizScale, freqScale);
+                    break;
+                case SDLK_N:
+                    // Toggles the scalogram's magnitude scale between equal
+                    // amplitude and L2 energy -- see heatmapAmplitudeNorm.
+                    // Same immediate rebuild as 'H'; only the scalogram, as
+                    // the conv band is self-normalized. Drops any pending
+                    // post-search brightness seed: it was converted into
+                    // the old mode's units (see the 'O' call site).
+                    heatmapAmplitudeNorm = !heatmapAmplitudeNorm;
+                    nextHeatmapMaxSeed = -1.0f;
+                    startHeatmapBuild();
                     break;
                 default: break;
                 }
@@ -2192,7 +2161,7 @@ int main(int argc, char* argv[]) {
         }
 
         // Wavelet shape recompute: fires once both targets have held steady
-        // for kHorizSettleSeconds, coalescing a whole burst of A/D and/or
+        // for kHorizSettleSeconds, coalescing a whole burst of
         // Z/X presses (or key-repeat while held) into a single FFT-
         // convolution pass instead of one per keystroke. Both the
         // convolution rebuild and (if needed) the scalogram rebuild are
@@ -2212,19 +2181,18 @@ int main(int argc, char* argv[]) {
             // the rebuild starts once kHeatmapSettleSeconds of quiet has
             // passed (see the poll below), rather than right here alongside
             // the cheap conv rebuild -- see heatmapBuildPendingSettle's own
-            // declaration for why. A horizScale (A/D)-only change doesn't
+            // declaration for why. A horizScale-only change doesn't
             // set this, since the scalogram already covers every scale.
             if (waveletFamily != heatmapFamily || std::fabs(freqScale - heatmapFreqScale) > 1e-9)
                 heatmapBuildPendingSettle = true;
         }
 
         // Deferred scalogram rebuild: fires kHeatmapSettleSeconds (1s) after
-        // the last A/D/Z/X/Space press, not kHorizSettleSeconds like the
+        // the last Z/X/Space press, not kHorizSettleSeconds like the
         // conv rebuild above -- see heatmapBuildPendingSettle's declaration.
         // Still keyed off waveletChangeTick, which every one of those key
         // handlers (and the 'O' search below) stamps with `now`, so any
-        // further press keeps pushing this back too, even an A/D-only one
-        // that doesn't itself set heatmapBuildPendingSettle.
+        // further press keeps pushing this back too.
         if (heatmapBuildPendingSettle && hasSettledFor(now, waveletChangeTick, perfFreq, kHeatmapSettleSeconds)) {
             heatmapBuildPendingSettle = false;
             startHeatmapBuild(std::max(nextHeatmapMaxSeed, 0.0f));
@@ -2234,12 +2202,12 @@ int main(int argc, char* argv[]) {
         // Poll: background convolution recompute finished -- swap its
         // staged result into the live buffers (same end state the old
         // synchronous rebuildWaveletAndConv left), then chase any newer
-        // A/D/Z/X request that landed while it was running.
+        // Z/X request that landed while it was running.
         if (convBuildReady.load()) {
             convBuildThread.join();
             convBuildBusy  = false;
             convBuildReady = false;
-            // Every A/D/Z/X/Space press that triggered this build already
+            // Every Z/X/Space press that triggered this build already
             // called resetWaveletView() itself, synchronously, the instant
             // it was pressed (see rebuildWaveletDisplayOnly's call sites
             // above) -- the panel should already be centered on this same
@@ -2249,12 +2217,10 @@ int main(int argc, char* argv[]) {
             // rather than only on a duration/size change, so the panel
             // stays centered on every wavelet-shape change, not just ones
             // that happen to change the sample count.
-            morletUnit    = std::move(convStagingUnit);
             convBandMag   = std::move(convStagingBandMag);
             convBandPhase = std::move(convStagingBandPhase);
             convBandMax   = convStagingBandMax;
-            rebuildMorletUnit2x(convBuildFamily, convBuildH, convBuildF);
-            applyVertGain();
+            rebuildWaveletDisplayOnly(convBuildFamily, convBuildH, convBuildF);
             resetWaveletView();
             hiResValid = false;
             if (!bandShown) convBandTexDirty = true; // live band changed and it's the one currently shown
@@ -2279,11 +2245,11 @@ int main(int argc, char* argv[]) {
             hoverConvBandMag   = std::move(hoverConvStagingBandMag);
             hoverConvBandPhase = std::move(hoverConvStagingBandPhase);
             hoverConvBandMax   = hoverConvStagingBandMax;
-            hoverConvLiveH     = hoverConvBuildH;
+            hoverConvLiveTuning = hoverConvBuildTuning;
             if (bandShown) convBandTexDirty = true; // hover band changed and it's the one currently shown
             if (hoverConvBuildPending) {
                 hoverConvBuildPending = false;
-                requestHoverConvBuild(hoverConvPendingFamily, hoverConvPendingH);
+                requestHoverConvBuild(hoverConvPendingFamily, hoverConvPendingTuning);
             }
         }
 
@@ -2326,7 +2292,7 @@ int main(int argc, char* argv[]) {
             heatmapBuildReady = false;
             if (heatmapBuildPending) {
                 heatmapBuildPending = false;
-                heatmapScales = buildLinearGrid(kScaleMin, kScaleMax, heatmapPendingRows);
+                heatmapTunings = buildRowTunings(heatmapPendingRows, heatmapPendingFamily, heatmapPendingFreqScale);
                 heatmapBuiltRows = heatmapPendingRows;
                 heatmapBuiltCols = heatmapPendingCols;
                 beginHeatmapBuild(heatmapPendingRows, heatmapPendingCols, heatmapPendingMaxSeed);
@@ -2336,7 +2302,7 @@ int main(int argc, char* argv[]) {
                 // else advances it except another startHeatmapBuild call,
                 // which would itself have re-queued these very pending
                 // fields with a newer generation already.
-                heatmapThread = std::thread(heatmapBuildJob, heatmapPendingFamily, heatmapPendingFreqScale,
+                heatmapThread = std::thread(heatmapBuildJob, heatmapPendingFamily,
                                              heatmapPendingRows, heatmapPendingCols,
                                              heatmapBuildGeneration.load(std::memory_order_relaxed));
             } else {
@@ -2373,19 +2339,18 @@ int main(int argc, char* argv[]) {
         // CONVOLUTION BAND panel can be pointed at the hover-scale result --
         // built below -- *before* it's actually drawn this frame, not one
         // frame late. The cursor-readout block further down reuses
-        // isHoveringHeatmap/scaleAtCursor rather than recomputing them.
+        // isHoveringHeatmap/tuningAtCursor rather than recomputing them.
         const bool isHoveringHeatmap = mouseX >= (float)winW;
-        double scaleAtCursor = horizScale; // meaningless unless isHoveringHeatmap
+        WaveletTuning tuningAtCursor{horizScale, freqScale}; // meaningless unless isHoveringHeatmap
         if (isHoveringHeatmap) {
             double axisAtCursor = (double)toWX(mouseY, panYH, scaleYH);
-            // axisToScale clamps internally (1/hScale into [kInvScaleAtMax,
-            // kInvScaleAtMin] before reciprocating -- see its comment above)
-            // -- unlike a grid/step-quantized value like A/D's, this one is
+            // axisToHz clamps into hzRange (see its comment above)
+            // -- unlike a grid/step-quantized value like Z/X's, this one is
             // driven directly by raw mouse position against whatever
             // panYH/scaleYH the heatmap's axis has drifted to, with nothing
             // else bounding it. Hovering after enough zoom/pan drift on
             // that axis used to be able to push an unclamped value
-            // arbitrarily far outside [kScaleMin, kScaleMax] and straight
+            // arbitrarily far outside the scalogram's range and straight
             // into buildMotherWavelet's hover-kernel preview further down --
             // makeMorletMotherWavelet's `(long)std::llround(support *
             // sampleRate)` on an infinite/astronomical `support` is
@@ -2394,19 +2359,19 @@ int main(int argc, char* argv[]) {
             // and the resulting garbage cast to size_t was the actual
             // std::vector allocation size behind the "bad_alloc while
             // zooming out" crash.
-            scaleAtCursor = axisToScale(axisAtCursor);
+            tuningAtCursor = tuneToHz(waveletFamily, axisToHz(axisAtCursor), freqScale);
 
             // Debounce (kHoverSettleSeconds) before actually requesting a
-            // background convolution build at this scale -- scaleAtCursor
+            // background convolution build at this scale -- tuningAtCursor
             // is driven directly off raw mouse position with no grid
             // stepping, so it changes on essentially every mouse-move while
             // hovering; firing a build per-frame would just discard almost
             // all of that work. Mirrors waveletDirty/waveletChangeTick's
-            // A/D/Z/X settle check above, at kHoverSettleSeconds instead of
+            // Z/X settle check above, at kHoverSettleSeconds instead of
             // kHorizSettleSeconds since this is exploratory, not a
             // committed edit.
-            if (std::fabs(scaleAtCursor - hoverConvTargetH) > hoverConvTargetH * kHoverScaleEpsilon) {
-                hoverConvTargetH = scaleAtCursor;
+            if (!sameTuning(hoverConvTarget, tuningAtCursor)) {
+                hoverConvTarget = tuningAtCursor;
                 hoverConvChangeTick = now;
             }
             bool hoverSettled = hasSettledFor(now, hoverConvChangeTick, perfFreq, kHoverSettleSeconds);
@@ -2414,12 +2379,11 @@ int main(int argc, char* argv[]) {
             // whatever's already live or in-flight so holding still over
             // one cell doesn't re-request every single frame once settled.
             bool alreadyLiveOrBuilding =
-                (waveletFamily == hoverConvBuildFamily &&
-                 std::fabs(hoverConvTargetH - hoverConvBuildH) <= hoverConvTargetH * kHoverScaleEpsilon) ||
+                (waveletFamily == hoverConvBuildFamily && sameTuning(hoverConvTarget, hoverConvBuildTuning)) ||
                 (hoverConvBuildPending && waveletFamily == hoverConvPendingFamily &&
-                 std::fabs(hoverConvTargetH - hoverConvPendingH) <= hoverConvTargetH * kHoverScaleEpsilon);
+                 sameTuning(hoverConvTarget, hoverConvPendingTuning));
             if (hoverSettled && !alreadyLiveOrBuilding)
-                requestHoverConvBuild(waveletFamily, hoverConvTargetH);
+                requestHoverConvBuild(waveletFamily, hoverConvTarget);
         }
         // Only trust the hover build for display if it's actually for the
         // live family -- a Space press after the build was requested/
@@ -2427,7 +2391,7 @@ int main(int argc, char* argv[]) {
         // (freqScale read fresh inside hoverConvBuildJob covers Z/X
         // drift already, but family isn't captured that way -- see
         // hoverConvBuildJob).
-        const bool hoverConvUsable = isHoveringHeatmap && hoverConvLiveH >= 0.0
+        const bool hoverConvUsable = isHoveringHeatmap && hoverConvLiveTuning.hScale >= 0.0
             && hoverConvBuildFamily == waveletFamily && !hoverConvBandMag.empty();
         // Which source currently feeds the CONVOLUTION BAND panel's
         // texture -- read at texture-upload time further down. Marking the
@@ -2435,12 +2399,13 @@ int main(int argc, char* argv[]) {
         // itself changes -- not just its contents -- means holding still
         // over one already-shown hovered cell doesn't force a redundant
         // re-upload every frame, the same "only touch it when something
-        // actually changed" idea bandShown/bandShownH replaces below.
+        // actually changed" idea bandShown/bandShownTuning replaces below.
         if (hoverConvUsable != bandShown ||
-            (hoverConvUsable && std::fabs(hoverConvLiveH - bandShownH) > 1e-9)) {
+            (hoverConvUsable && (hoverConvLiveTuning.hScale != bandShownTuning.hScale ||
+                                 hoverConvLiveTuning.fScale != bandShownTuning.fScale))) {
             convBandTexDirty = true;
             bandShown  = hoverConvUsable;
-            bandShownH = hoverConvUsable ? hoverConvLiveH : -1.0;
+            bandShownTuning = hoverConvUsable ? hoverConvLiveTuning : WaveletTuning{-1.0, -1.0};
         }
 
         // Settled = the pan/zoom smoothing animation has actually finished, not
@@ -2703,24 +2668,22 @@ int main(int argc, char* argv[]) {
         }
 
         // Live wavelet-parameter readout on the top panel's label: shows the
-        // *Target* values (not the debounced Applied ones) so A/D/Z/X
+        // *Target* values (not the debounced Applied ones) so Z/X
         // presses read back instantly, even during the brief window before
-        // the actual recompute below catches up. f0 is the *effective*
-        // instantaneous frequency (depends on both horizScale and
-        // freqScale now -- see dilatedOscillatorF0); freqScaleTarget alone
-        // is just the family's reference frequency at scale == 1.
+        // the actual recompute below catches up. The frequency is the
+        // *effective* one (see hzLabel), which depends on both horizScale
+        // and freqScale.
         // Kept short: it has to fit the left panel stack's width (half of a
         // 1920px window, i.e. 60 characters at kUiTextScale) even with the
         // widest values and the busy tag, without running into the
         // scalogram. No key hints here -- those live on the F1 help screen,
         // as does the blue/pink/orange color legend.
-        std::string shapeText = shapeParamLabel(waveletFamily, horizScaleTarget, freqScaleTarget);
         series[0].name = std::format(
-            "{}  scale={:.2f}x{}{}  gain={:.2f}x{}",
-            familyName(waveletFamily), horizScaleTarget,
-            shapeText.empty() ? "" : "  ", shapeText, vertGain,
+            "{}  {}  gain={:.2f}x{}",
+            familyName(waveletFamily), hzLabel(waveletFamily, horizScaleTarget, freqScaleTarget), vertGain,
             convBuildBusy.load() ? "  computing..." : "");
         series[2].name = std::format("CONVOLUTION BAND (INPUT * {})", familyName(waveletFamily));
+        series[3].name = std::format("AMPLITUDE (INPUT * {})", familyName(waveletFamily));
 
         // ── CWT scalogram (right half) ───────────────────────────────────────────
         // heatLabel (the scalogram's build-status line) is computed once
@@ -2733,16 +2696,19 @@ int main(int argc, char* argv[]) {
         // other binding is on the help screen itself.
         const char* heatAxisTag = heatmapLogAxis ? "log" : "lin";
         const char* heatPhaseTag = heatmapAbsolutePhase ? "abs phase" : "resid phase";
+        // Kept to 2-3 characters: this label shares its line with the
+        // bottom-left cursor readout (see above).
+        const char* heatNormTag = heatmapAmplitudeNorm ? "amp" : "L2";
         std::string heatLabel = heatmapBuilding
-            ? std::format("CWT {}  {}  building {}/{}  F1: help",
-                           heatAxisTag, heatPhaseTag, heatmapRowsCopiedCount, heatmapBuiltRows)
+            ? std::format("CWT {} {}  {}  building {}/{}  F1: help",
+                           heatAxisTag, heatNormTag, heatPhaseTag, heatmapRowsCopiedCount, heatmapBuiltRows)
             // heatmapBuiltRows here too (not just the building branch
             // above) -- F6/F7/F8 change the row count (16/4/1 px stride ->
             // a real rebuild with a different target), but a Coarse or
             // Medium build often finishes within a frame or two, so this
             // number is the only visible confirmation of which mode is on.
-            : std::format("CWT {}  {}  {} rows  F1: help",
-                           heatAxisTag, heatPhaseTag, heatmapBuiltRows);
+            : std::format("CWT {} {}  {}  {} rows  F1: help",
+                           heatAxisTag, heatNormTag, heatPhaseTag, heatmapBuiltRows);
 
         // Re-upload the texture whenever a row has landed since the last
         // upload; normalized against the running heatmapMax, so already-
@@ -2924,8 +2890,8 @@ int main(int argc, char* argv[]) {
             // i.e. the whole viewport, which may extend beyond the
             // recording's duration or the wavelet's scale range if panned/
             // zoomed past the data. worldYLo/Hi are in *axis* units (see
-            // scaleToAxis/axisToScale above), not raw scale -- convert back
-            // via axisToScale wherever an actual scale value is needed.
+            // hzToAxis/axisToHz above), not Hz -- convert back via axisToHz
+            // wherever an actual frequency is needed.
             double worldXLo = (double)toWX(0.0f, panX, scaleX);
             double worldXHi = (double)toWX((float)winW, panX, scaleX);
             double worldYLo = (double)toWX(0.0f, panYH, scaleYH);
@@ -3036,14 +3002,9 @@ int main(int argc, char* argv[]) {
             std::string msg;
             if (searching) {
                 msg = std::format("Searching: coarse + top-{} drill-down (TBB x{})...", kSearchTopK, kMaxParallelConvolutions);
-            } else if (motherWavelets()[waveletFamily]->hasFrequencyParam()) {
-                msg = std::format(
-                    "Found peak amplitude: f0={:.1f}Hz  env={:.2f}x  peak={:.3f}",
-                    kMorletF0Hz * freqScaleTarget, horizScaleTarget, searchBestPeak);
             } else {
-                msg = std::format(
-                    "Found peak amplitude: env={:.2f}x  peak={:.3f}",
-                    horizScaleTarget, searchBestPeak);
+                msg = std::format("Found peak amplitude: {}  peak={:.3f}",
+                                  hzLabel(waveletFamily, horizScaleTarget, freqScaleTarget), searchBestPeakShown);
             }
             // Scale down (from a preferred size) if the message wouldn't
             // otherwise fit the window -- the message length varies with
@@ -3153,15 +3114,15 @@ int main(int argc, char* argv[]) {
                 // currently in) to read back the (time, scale) cell under
                 // the cursor.
                 float worldXAtCursor = toWX(mouseX - (float)winW, panX, scaleX);
-                // scaleAtCursor itself (already run through axisToScale) is
+                // tuningAtCursor itself (already run through axisToHz) is
                 // now computed once, up in the hoisted hover block above --
                 // reused here rather than redone, so there's exactly one
                 // place doing that conversion (see its comment there for
-                // why axisToScale clamps internally: an UBSan-found
+                // why axisToHz clamps internally: an UBSan-found
                 // "bad_alloc while zooming out" crash). The raw axis value
                 // is still needed locally for rowFrac's own
                 // (unclamped-until-here) bucketing below, since the row
-                // grid is uniform in axis space, not in scaleAtCursor's own
+                // grid is uniform in axis space, not in tuningAtCursor's own
                 // (nonlinear) units.
                 double axisAtCursorForRow = (double)toWX(mouseY, panYH, scaleYH);
                 double colFrac = std::clamp((double)worldXAtCursor / std::max(duration, 1e-9), 0.0, 1.0);
@@ -3170,10 +3131,9 @@ int main(int argc, char* argv[]) {
                 int row = std::clamp((int)(rowFrac * heatmapLiveRows), 0, heatmapLiveRows - 1);
                 float coef  = heatmap[(size_t)row * heatmapLiveCols + col];
                 float phase = heatmapPhase[(size_t)row * heatmapLiveCols + col];
-                std::string hoverShape = shapeParamLabel(waveletFamily, scaleAtCursor, freqScale);
-                label = std::format("{}  scale={:.2f}x{}{}  mag={:.4f}  phase={:+.0f}\xC2\xB0",
-                                     fmtTime((double)worldXAtCursor), scaleAtCursor,
-                                     hoverShape.empty() ? "" : "  ", hoverShape, coef,
+                label = std::format("{}  {}  mag={:.4f}  phase={:+.0f}\xC2\xB0",
+                                     fmtTime((double)worldXAtCursor),
+                                     hzLabel(waveletFamily, tuningAtCursor.hScale, tuningAtCursor.fScale), coef,
                                      phase * 180.0f / (float)kPi);
 
                 // Crosshair: horizontal line across the scalogram at the
@@ -3206,9 +3166,9 @@ int main(int argc, char* argv[]) {
 
                 // Demonstrate the wavelet at this exact (scale, shape
                 // parameter) on the wavelet panel, overlaid on top of
-                // whatever A/D/Z/X currently has dialed in.
+                // whatever Z/X currently has dialed in.
                 {
-                    std::vector<float> hoverKernel = buildMotherWavelet(waveletFamily, scaleAtCursor, freqScale);
+                    std::vector<float> hoverKernel = buildMotherWavelet(waveletFamily, tuningAtCursor.hScale, tuningAtCursor.fScale);
                     size_t n = hoverKernel.size();
                     if (n >= 2) {
                         long half = ((long)n - 1) / 2;
@@ -3312,8 +3272,7 @@ int main(int argc, char* argv[]) {
                 {"G",            "Toggle background grid"},
                 {"M",            "Toggle overlay / split-panel view"},
                 {"Space",        "Switch mother wavelet: Morlet <-> Mexican hat"},
-                {"A / D",        "Dilate the wavelet's scale (wider envelope, proportionally lower pitch)"},
-                {"Z / X",        "Raise / lower the reference frequency (Morlet only)"},
+                {"Z / X",        "More / fewer cycles in the wavelet: sharper pitch / sharper timing (Morlet only)"},
                 {"W / S",        "Wavelet panel display gain"},
                 {"O",            "Search for the scale + frequency with the highest convolution peak"},
                 {"1-9",          "Scalogram gamma: 1 = peaks only, 5 = default, 9 = lights up the darkest parts"},
@@ -3321,6 +3280,7 @@ int main(int argc, char* argv[]) {
                 {"F6 / F7 / F8", "Scalogram rows: coarse (16px) / medium (4px) / pixel-perfect"},
                 {"L",            "Scalogram Y axis: log(scale) / linear frequency (straight chirps)"},
                 {"H",            "Phase colors: carrier-relative residual / raw absolute phase (pywavelet)"},
+                {"N",            "Scalogram brightness: equal amplitude (equal-loudness tones match) / L2 energy (pywavelet)"},
                 {"",             ""},
                 {"Drag",         "Pan; over the scalogram, pans time and scale together"},
                 {"Scroll",       "Zoom time + amplitude; over the scalogram, time + scale"},
@@ -3367,22 +3327,45 @@ int main(int argc, char* argv[]) {
         // parallel and so brief) call rather than backgrounded like the
         // convolution/scalogram rebuilds above -- it's a deliberate,
         // explicit action the user triggers and waits on, not something
-        // that needs to stay out of the way of continued A/D/Z/X editing.
+        // that needs to stay out of the way of continued Z/X editing.
         // The "searching..." frame requested above (searching was already
         // true) has just been shown, so apply the winner exactly like a
-        // manual A/D/Z/X press would right after this blocking call.
+        // manual Z/X press would right after this blocking call.
         if (searchNeedsRun) {
             // The scale Morlet's search holds fixed (see runSearchParallel's
             // own comment) -- the live heatmap's own single loudest cell,
             // mapped back to that row's hScale. Thin wrapper around
             // wavelet.hpp's own bestScaleFromHeatmap (a pure function,
-            // unit-tested there); falls back to the live A/D value if the
+            // unit-tested there); falls back to the live scale if the
             // heatmap hasn't produced any real signal yet (still building,
             // or a silent/near-silent recording).
+            //
+            // Ranked in L2 energy units whichever mode is on screen, the
+            // units the search itself scores in: in amplitude mode each row
+            // is multiplied back by its gain. Otherwise hiss and clicks,
+            // which amplitude mode brightens toward high frequencies, could
+            // outrank the tone the search is for. Only Morlet's search uses
+            // this scale (see runSearchParallel), and its gain is closed-form.
+            std::vector<double> seedRowWeights;
+            if (heatmapAmplitudeNorm && waveletFamily == kMorletFamily && heatmapFamily == kMorletFamily) {
+                seedRowWeights.resize(heatmapTunings.size());
+                for (size_t r = 0; r < heatmapTunings.size(); ++r)
+                    seedRowWeights[r] = ::cwtRowAmplitudeGain(*motherWavelets()[heatmapFamily], heatmapTunings[r].hScale,
+                                                              heatmapTunings[r].fScale, familyParams, kAmplitudeKernelSigma);
+            }
+            std::vector<double> rowScales;
+            rowScales.reserve(heatmapTunings.size());
+            for (const WaveletTuning& t : heatmapTunings) rowScales.push_back(t.hScale);
             double morletFixedHScale = ::bestScaleFromHeatmap(heatmap, heatmapLiveRows, heatmapLiveCols,
-                                                                heatmapScales, /*fallback=*/horizScale);
+                                                                rowScales, /*fallback=*/horizScale,
+                                                                seedRowWeights);
             runSearchParallel(morletFixedHScale);
-            nextHeatmapMaxSeed = (float)searchBestPeak; // see its own declaration and startHeatmapBuild's comment
+            searchBestPeakShown = heatmapAmplitudeNorm
+                ? searchBestPeak * amplitudeNormFactor(::cwtRowAmplitudeGain(*motherWavelets()[waveletFamily],
+                                                                              searchBestH, searchBestF, familyParams,
+                                                                              kAmplitudeKernelSigma))
+                : searchBestPeak;
+            nextHeatmapMaxSeed = (float)searchBestPeakShown; // see its own declaration and startHeatmapBuild's comment
             horizScaleTarget = searchBestH;
             if (motherWavelets()[waveletFamily]->hasFrequencyParam())
                 freqScaleTarget = searchBestF;

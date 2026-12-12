@@ -196,13 +196,13 @@ inline std::vector<float> makeMorletMotherWavelet(double sampleRate, double osci
     const double support = sigmaMultiple * sigmaTSeconds;
     // Clamped before rounding to a long: every legitimate caller already
     // keeps hScale (and so sigmaTSeconds/support) within this app's own
-    // [kScaleMin, kScaleMax] bounds, but this function has no way to enforce
+    // limit (kMaxWaveletSeconds), but this function has no way to enforce
     // that itself, and std::llround's behavior on a value outside long's
     // range is undefined -- confirmed via UBSan to land on LONG_MIN on this
     // platform when a caller (the heatmap hover-preview, since fixed) fed it
     // an unclamped, occasionally-infinite scale. 1e7 samples is already
-    // several times past this app's own largest legitimate kernel (kScaleMax
-    // at even a 192kHz sample rate is well under 1e6 samples), so this is a
+    // many times past this app's own largest legitimate kernel (half of
+    // kMaxWaveletSeconds at 192kHz is under 4e5 samples), so this is a
     // generous backstop against future misuse, not a real limit -- kept
     // reasonably tight rather than astronomically large mainly so a test
     // that actually builds a maximally-clamped kernel (see
@@ -224,9 +224,10 @@ inline std::vector<float> makeMorletMotherWavelet(double sampleRate, double osci
 // built kernel (see MotherWavelet::sampleAnalyticResponse).
 //
 // Kernel w(t) = A exp(-t^2 / 2 sigma^2) cos(2 pi f0 t), sampled at fs. With
-// sigma*fs well above 1 (true for every scale this app reaches: the
-// narrowest row is still ~25 samples per sigma at 44.1kHz), sums over the
-// samples are fs times the integrals, so:
+// sigma*fs above 1 (true for every Morlet this app builds: at 44.1kHz the
+// 20kHz row has ~11 samples per sigma at the startup 5 cycles, ~2.2 at the
+// minimum of 1 -- see ranges.hpp), sums over the samples are fs times the
+// integrals, so:
 //   energy  sum w^2   = A^2 fs sigma sqrt(pi)/2 * (1 + exp(-(2 pi f0 sigma)^2))
 //   spectrum W(f)     = A fs sigma sqrt(2 pi)/2 * (G(f - f0) + G(f + f0)),
 //                       G(x) = exp(-2 pi^2 sigma^2 x^2)
@@ -235,6 +236,10 @@ inline std::vector<float> makeMorletMotherWavelet(double sampleRate, double osci
 // those either side of f0 brings it to exp(-18) ~ 1.5e-8 of its peak, below
 // float resolution. The G(f + f0) term only matters for low-cycle wavelets,
 // whose band then reaches down to DC.
+//
+// Near Nyquist this is deliberately *not* what sampling w(t) would give: a
+// sampled kernel folds whatever part of G lies above Nyquist back down, which
+// reads tones too loud and at the wrong row. This is the continuous wavelet.
 inline constexpr double kMorletBandSigmas = 6.0;
 
 struct MorletAnalyticResponse {
@@ -265,6 +270,39 @@ struct MorletAnalyticResponse {
             g += std::exp(-gaussCoeff * s * s);
         }
         return peak * g;
+    }
+};
+
+// Closed-form response of an energy-normalized, analytic Mexican hat -- the
+// same contract as MorletAnalyticResponse above.
+//
+// Kernel w(t) = A (1 - u^2) exp(-u^2 / 2), u = t / sigma:
+//   energy    sum w^2 = A^2 fs sigma sqrt(pi) 3/4
+//   spectrum  W(f)    = A fs sigma sqrt(2 pi) x^2 exp(-x^2 / 2), x = 2 pi f sigma
+// It is exactly zero at DC and peaks at x = sqrt(2), the family's reference
+// frequency. A kernel sampled and cut at a few sigma is neither: the cut
+// leaves it a DC response at every scale, and near the top of the scalogram
+// it is only ~3 samples long. x = 7 is where W has fallen to ~1.5e-9 of its
+// peak, below float resolution.
+inline constexpr double kMexicanHatBandX = 7.0;
+
+struct MexicanHatAnalyticResponse {
+    double radPerHz, gain;
+
+    MexicanHatAnalyticResponse(double sampleRate, double sigmaTSeconds)
+        : radPerHz(2.0 * kPi * sigmaTSeconds) {
+        const double A = 1.0 / std::sqrt(sampleRate * sigmaTSeconds * std::sqrt(kPi) * 0.75);
+        gain = 2.0 * A * sampleRate * sigmaTSeconds * std::sqrt(2.0 * kPi);
+    }
+
+    void band(double& loHz, double& hiHz) const {
+        loHz = 0.0;
+        hiHz = kMexicanHatBandX / radPerHz;
+    }
+
+    double at(double fHz) const {
+        const double x2 = (fHz * radPerHz) * (fHz * radPerHz);
+        return gain * x2 * std::exp(-0.5 * x2);
     }
 };
 
@@ -398,7 +436,7 @@ inline std::vector<Complex> makeAnalyticWavelet(const std::vector<float>& real) 
 // convolution in this app is monoRaw against some kernel, and monoRaw
 // itself never changes for the life of a loaded file, so its transform is
 // worth paying for exactly once (see wav_main.cpp, built right after
-// monoRaw is finalized) rather than redoing it on every A/D/Z/X edit, every
+// monoRaw is finalized) rather than redoing it on every Z/X edit, every
 // heatmap row, and every search candidate the way the original convolveSame
 // did.
 struct SharedSignalSpectrum {
@@ -817,6 +855,21 @@ inline double dilatedOscillatorF0(double hScale, double fScale, const WaveletFam
     return (p.baseF0Hz * fScale) / hScale;
 }
 
+// The (hScale, fScale) that puts `wavelet` at `hz`, asked for the cycles that
+// `fScale` stands for, without ever going wider than `maxHScale`. Every
+// family's frequency goes as 1/hScale. Where the cycles asked for would need
+// a wider wavelet than allowed, the frequency is kept and the cycles give
+// way: clamping hScale alone would silently move the wavelet to a higher
+// frequency than the row it is drawn on. A family with no frequency parameter
+// has no cycles to give, so it is just clamped.
+struct WaveletTuning { double hScale, fScale; };
+inline WaveletTuning tuneWaveletToHz(const MotherWavelet& wavelet, double hz, double fScale,
+                                     double maxHScale, const WaveletFamilyParams& p) {
+    const double hScale = wavelet.referenceCarrierHz(1.0, fScale, p) / hz;
+    if (hScale <= maxHScale) return {hScale, fScale};
+    return {maxHScale, wavelet.hasFrequencyParam() ? fScale * maxHScale / hScale : fScale};
+}
+
 // Wraps an angle (radians) into (-pi, pi] -- used to fold both a raw
 // carrier-phase ramp and an analytic-minus-carrier residual back into a
 // bounded range after subtracting a linearly-growing reference phase.
@@ -834,7 +887,7 @@ inline double wrapToPi(double x) {
 // window length -- the same reason the standard CWT scales wavelets by
 // 1/sqrt(scale). Shared by the 'O' search and every row of the scalogram
 // (computeHeatmapRow below); the *display* kernel (wav_main.cpp's
-// morletUnit) deliberately stays peak-normalized instead, since that's
+// morletUnit2x) deliberately stays peak-normalized instead, since that's
 // what makes the wavelet panel's trace comparable across scales by eye.
 inline std::vector<float> buildEnergyNormalizedKernel(const MotherWavelet& wavelet, double hScale, double fScale,
                                                         const WaveletFamilyParams& p,
@@ -845,6 +898,71 @@ inline std::vector<float> buildEnergyNormalizedKernel(const MotherWavelet& wavel
     double norm = (energy > 1e-20) ? 1.0 / std::sqrt(energy) : 0.0;
     for (float& x : kernel) x = (float)((double)x * norm);
     return kernel;
+}
+
+// How computeHeatmapRow scales a row's magnitudes.
+//
+// Energy: the raw coefficient against the unit-L2 kernel above (pywavelet's
+//   1/sqrt(scale) convention, which scripts/cross_validate.py compares
+//   against). White noise comes out flat across scales, but a pure tone of
+//   amplitude a reads a * |R(f)|, where the kernel's gain R grows as
+//   sqrt(scale): two equally loud tones at 80 Hz and 700 Hz give ridges
+//   ~3x apart, the lower one brighter.
+// Amplitude: the same coefficient divided by the row's own gain at its
+//   reference frequency (cwtRowAmplitudeGain below), so a cosine of
+//   amplitude a at that frequency reads exactly a, at any scale, in the
+//   recording's own sample units. Equally loud tones give equally bright
+//   ridges; broadband content (noise, clicks) reads brighter toward high
+//   frequencies instead. The same idea as MATLAB cwt's default L1
+//   normalization, defined by the response itself rather than by a power of
+//   the scale, so it also holds for a family whose shape changes with scale.
+enum class CwtNorm { Energy, Amplitude };
+
+// |R(fHz)|, the magnitude of a real kernel's frequency response at fHz:
+// the factor a cosine of that frequency comes out of the *analytic*
+// convolution scaled by (makeAnalyticWavelet doubles R for f > 0, and the
+// cosine's own positive-frequency half carries half its amplitude, so the
+// two cancel). Independent of where the kernel is centered. Rotates one
+// phasor rather than calling cos/sin per sample: the low-frequency rows'
+// kernels run to millions of samples, and this runs once per row.
+inline double kernelGainAtHz(const std::vector<float>& kernel, double fHz, double sampleRate) {
+    const double w = 2.0 * kPi * fHz / sampleRate;
+    const std::complex<double> step(std::cos(w), -std::sin(w));
+    std::complex<double> phasor(1.0, 0.0), acc(0.0, 0.0);
+    for (float x : kernel) {
+        acc += (double)x * phasor;
+        phasor *= step;
+    }
+    return std::abs(acc);
+}
+
+// The gain CwtNorm::Amplitude divides a row's energy-normalized magnitudes
+// by: |R| of the energy-normalized kernel at the family's reference
+// frequency. From the closed-form response where the family has one (the
+// untruncated wavelet, what computeHeatmapRowBandLimited convolves with),
+// otherwise from the built kernel (what computeHeatmapRowViaKernel
+// convolves with). The two row paths each compute this from their own
+// response instead, so a matched tone reads its amplitude exactly whichever
+// path a row takes; this standalone version is for callers converting an
+// energy-normalized number into the same units, e.g. wav_main.cpp turning
+// an 'O' search peak into a scalogram brightness seed.
+inline double cwtRowAmplitudeGain(const MotherWavelet& wavelet, double hScale, double fScale,
+                                   const WaveletFamilyParams& p, double sigmaMultiple) {
+    const double carrierHz = wavelet.referenceCarrierHz(hScale, fScale, p);
+    double loHz, hiHz, halfSupportSeconds;
+    if (wavelet.analyticBand(hScale, fScale, p, sigmaMultiple, loHz, hiHz, halfSupportSeconds)) {
+        float analytic = 0.0f;
+        wavelet.sampleAnalyticResponse(hScale, fScale, p, carrierHz, 0.0, 1, &analytic);
+        return 0.5 * (double)analytic; // analytic response is 2R for f > 0
+    }
+    return kernelGainAtHz(buildEnergyNormalizedKernel(wavelet, hScale, fScale, p, sigmaMultiple),
+                          carrierHz, p.sampleRate);
+}
+
+// 1/gain, or 0 for a row with no response at its reference frequency
+// (nothing meaningful to scale to; its magnitudes are ~0 anyway).
+inline float amplitudeNormFactor(double gain) {
+    return gain > 1e-20 ? (float)(1.0 / gain) : 0.0f;
 }
 
 // One CWT row's worth of binned magnitude/phase columns: the wavelet's
@@ -883,6 +1001,10 @@ inline std::vector<float> buildEnergyNormalizedKernel(const MotherWavelet& wavel
 // coefficient, just colored by its raw phase instead of a carrier-relative
 // residual.
 //
+// `norm` (default CwtNorm::Energy) picks the magnitude scale -- see CwtNorm.
+// It never changes the phase, or the shape of a row: Amplitude divides every
+// column of a row by the same per-row constant.
+//
 // Two implementations, same contract: computeHeatmapRowBandLimited (below)
 // for families with a closed-form spectrum (Morlet), computeHeatmapRowViaKernel
 // for everything else. computeHeatmapRow at the bottom picks between them.
@@ -894,11 +1016,13 @@ inline void computeHeatmapRowViaKernel(const SharedSignalSpectrum& shared, const
                                         double hScale, double fScale, int cols,
                                         const WaveletFamilyParams& p, double kernelSigmaMultiple,
                                         std::vector<float>& outMag, std::vector<float>& outPhase,
-                                        bool rawPhase = false) {
+                                        bool rawPhase = false, CwtNorm norm = CwtNorm::Energy) {
     std::vector<float> kernel = buildEnergyNormalizedKernel(wavelet, hScale, fScale, p, kernelSigmaMultiple);
     std::vector<Complex> analyticKernel = makeAnalyticWavelet(kernel);
     std::vector<Complex> c = convolveSharedComplex(shared, analyticKernel);
     double carrierHz = wavelet.referenceCarrierHz(hScale, fScale, p);
+    const float magScale = norm == CwtNorm::Amplitude
+        ? amplitudeNormFactor(kernelGainAtHz(kernel, carrierHz, p.sampleRate)) : 1.0f;
     outMag.assign((size_t)cols, 0.0f);
     outPhase.assign((size_t)cols, 0.0f);
     size_t n = c.size();
@@ -912,6 +1036,8 @@ inline void computeHeatmapRowViaKernel(const SharedSignalSpectrum& shared, const
             outPhase[col] = (float)wrapToPi((double)std::arg(c[i]) - carrierPhase);
         }
     }
+    if (magScale != 1.0f)
+        for (float& m : outMag) m *= magScale;
 }
 
 // How densely the band-limited path samples its output, relative to the
@@ -938,6 +1064,133 @@ inline constexpr double kBandLimitedSamplesPerColumn = 8.0;
 // those tails to the kernel's own length instead; such rows keep it.
 inline constexpr float kBandLimitedMaxDcResponse = 1e-5f;
 
+// The band-limited path below does one transform of M points per row. Once M
+// outgrows a core's cache that stops paying: rows run on every core at once
+// and all wait for the same memory. Rows above this many points are computed
+// in blocks instead (computeHeatmapRowInBlocks) -- in practice a Mexican
+// hat's upper rows and a low-cycle Morlet's top ones. Measured on 10 threads,
+// a 30 s recording's 270 Mexican hat rows: 2.0 s without blocks, 0.6 s with.
+inline constexpr size_t kBlockedRowMinPoints = size_t{1} << 17;
+// Samples per block, and how much of each end is thrown away: the outer half
+// of that margin fades the input in or out, so that the jump between a
+// block's two ends makes no trace of its own; the inner half has to hold
+// the wavelet's tails.
+inline constexpr size_t kRowBlockSize = size_t{1} << 13;
+inline constexpr size_t kRowBlockMargin = size_t{1} << 10;
+
+// The same row as computeHeatmapRowBandLimited, computed block by block
+// (overlap-save) with the closed-form response sampled at the block's own
+// frequency bins. Returns false, leaving outMag/outPhase untouched, if the
+// wavelet is too long for a block's margin or responds at DC.
+//
+// The one difference in the result: the faint ~1/t tail a click leaves in a
+// row whose band is cut at Nyquist ends 512 to 1024 samples after the click,
+// where it is down to about 0.1% of the click's own peak.
+inline bool computeHeatmapRowInBlocks(const SharedSignalSpectrum& shared, const MotherWavelet& wavelet,
+                                       double hScale, double fScale, int cols,
+                                       const WaveletFamilyParams& p, double kernelSigmaMultiple,
+                                       std::vector<float>& outMag, std::vector<float>& outPhase,
+                                       bool rawPhase = false, CwtNorm norm = CwtNorm::Energy) {
+    constexpr size_t B = kRowBlockSize, margin = kRowBlockMargin, hop = B - 2 * margin, fade = margin / 2;
+    const std::vector<float>& signal = *shared.rawSignal;
+    const size_t n = shared.n;
+    if (n == 0 || cols <= 0) return false;
+    const double fs = p.sampleRate;
+
+    double loHz, hiHz, halfSupportSeconds;
+    if (!wavelet.analyticBand(hScale, fScale, p, kernelSigmaMultiple, loHz, hiHz, halfSupportSeconds))
+        return false;
+    if (!(loHz < 0.5 * fs)) return false;
+    // Twice the support: at 3 sigma a tail is still 1% of the peak, at 6 it's gone.
+    if (!(2.0 * halfSupportSeconds * fs <= (double)(margin - fade))) return false;
+
+    const double binHz = fs / (double)B;
+    const size_t jLo = (size_t)std::floor(loHz / binHz);
+    const size_t jHi = std::min(B / 2, (size_t)std::ceil(std::min(hiHz, 0.5 * fs) / binHz));
+    const size_t bandBins = jHi - jLo + 1;
+
+    // Every `stride`-th sample is enough (see kBandLimitedOversample and
+    // kBandLimitedSamplesPerColumn). A power of two dividing the margin and
+    // the hop, so every block's outputs fall on multiples of it.
+    size_t stride = 1;
+    while (2 * stride <= fade && kBandLimitedOversample * (double)bandBins <= (double)(B / (2 * stride))
+           && kBandLimitedSamplesPerColumn * (double)cols * (double)(2 * stride) <= (double)n)
+        stride *= 2;
+    const size_t M = B / stride;
+
+    std::vector<float> response(bandBins);
+    wavelet.sampleAnalyticResponse(hScale, fScale, p, (double)jLo * binHz, binHz, bandBins, response.data());
+    if (jLo == 0 && response[0] > kBandLimitedMaxDcResponse * *std::max_element(response.begin(), response.end()))
+        return false;
+    if (jLo == 0) response.front() *= 0.5f; // as makeAnalyticWavelet: DC and Nyquist aren't doubled
+    if (jHi == B / 2) response.back() *= 0.5f;
+
+    static const std::vector<float> fadeIn = [] {
+        std::vector<float> f(fade);
+        for (size_t i = 0; i < fade; ++i) f[i] = (float)(0.5 - 0.5 * std::cos(kPi * ((double)i + 0.5) / (double)fade));
+        return f;
+    }();
+
+    const auto plan = pocketfft::detail::get_plan<ComplexFftPlan>(M);
+    std::vector<float>   in(B);
+    std::vector<Complex> spec(B / 2 + 1), buf(M);
+    struct Best { float power = 0.0f; Complex value; size_t sample = 0, q = 0; };
+    std::vector<Best> best((size_t)cols);
+
+    size_t col = 0;
+    auto colEnd = [&](size_t c) { return ((c + 1) * n + (size_t)cols - 1) / (size_t)cols; }; // first sample past column c
+    for (size_t start = 0; start < n; start += hop) {
+        // Block sample k is recording sample start + k - margin; silence outside it.
+        const size_t head = start < margin ? margin - start : 0;
+        const size_t have = std::min(B, n + margin - start);
+        std::fill(in.begin(), in.begin() + (long)head, 0.0f);
+        std::copy(signal.begin() + (long)(start + head - margin), signal.begin() + (long)(start + have - margin),
+                  in.begin() + (long)head);
+        std::fill(in.begin() + (long)have, in.end(), 0.0f);
+        for (size_t i = 0; i < fade; ++i) {
+            in[i] *= fadeIn[i];
+            in[B - 1 - i] *= fadeIn[i];
+        }
+
+        execForward(B, in.data(), spec.data());
+        for (size_t b = 0; b < bandBins; ++b) buf[b] = spec[jLo + b] * response[b];
+        std::fill(buf.begin() + (long)bandBins, buf.end(), Complex(0.0f, 0.0f));
+        execComplexInPlace(*plan, buf.data(), /*forward=*/false, 1.0f / (float)B);
+
+        const size_t stop = std::min(n, start + hop);
+        size_t i = start, q = margin / stride;
+        while (i < stop) {
+            while (i >= colEnd(col)) ++col;
+            const size_t runStop = std::min(stop, colEnd(col));
+            Best& top = best[col];
+            for (; i < runStop; i += stride, ++q) {
+                const float power = std::norm(buf[q]);
+                if (power > top.power) top = {power, buf[q], i, q};
+            }
+        }
+    }
+
+    const double carrierHz = wavelet.referenceCarrierHz(hScale, fScale, p);
+    float magScale = 1.0f;
+    if (norm == CwtNorm::Amplitude) {
+        float analytic = 0.0f;
+        wavelet.sampleAnalyticResponse(hScale, fScale, p, carrierHz, 0.0, 1, &analytic);
+        magScale = amplitudeNormFactor(0.5 * (double)analytic);
+    }
+    outMag.assign((size_t)cols, 0.0f);
+    outPhase.assign((size_t)cols, 0.0f);
+    for (size_t c = 0; c < (size_t)cols; ++c) {
+        const Best& top = best[c];
+        if (top.power == 0.0f) continue;
+        outMag[c] = std::sqrt(top.power) * magScale;
+        // The band was shifted down by jLo bins of this block: put that back.
+        double cycles = (double)((jLo * top.q) % M) / (double)M;
+        if (!rawPhase) cycles -= carrierHz * (double)top.sample / fs;
+        outPhase[c] = (float)wrapToPi((double)std::arg(top.value) + 2.0 * kPi * (cycles - std::floor(cycles)));
+    }
+    return true;
+}
+
 // Band-limited, decimated path. The analytic coefficient c(t) only contains
 // the frequencies inside the wavelet's band [jLo, jHi] (in FFT bins of the
 // shared spectrum), so it is fully determined by those few bins:
@@ -959,12 +1212,16 @@ inline constexpr float kBandLimitedMaxDcResponse = 1e-5f;
 // Returns false, leaving outMag/outPhase untouched, when this path doesn't
 // apply and the caller should use computeHeatmapRowViaKernel instead:
 //   - the family has no closed-form response (MotherWavelet::analyticBand);
-//   - the band reaches Nyquist: the sampled kernel the time-domain path
-//     uses folds anything above it back down (aliasing), which the closed
-//     form doesn't model, so those rows keep the kernel path's exact output;
+//   - the whole band lies above Nyquist;
 //   - the shared spectrum isn't zero-padded enough for this kernel's support
 //     (the same requirement the time-domain path has);
 //   - the wavelet responds at DC (see kBandLimitedMaxDcResponse).
+//
+// A band reaching past Nyquist is cut off there: the recording has nothing
+// above it. (The time-domain path's sampled kernel instead folds that part of
+// its response back down, so near the top of the scalogram it reads tones too
+// loud and at the wrong row.) The cut is a sharp edge, so a click leaves a
+// faint ~1/t tail in those top rows: a few percent after 20 samples.
 //
 // Differences from computeHeatmapRowViaKernel's output: the response is the
 // untruncated wavelet rather than one cut at kernelSigmaMultiple sigma (a
@@ -975,7 +1232,7 @@ inline bool computeHeatmapRowBandLimited(const SharedSignalSpectrum& shared, con
                                           double hScale, double fScale, int cols,
                                           const WaveletFamilyParams& p, double kernelSigmaMultiple,
                                           std::vector<float>& outMag, std::vector<float>& outPhase,
-                                          bool rawPhase = false) {
+                                          bool rawPhase = false, CwtNorm norm = CwtNorm::Energy) {
     const size_t n = shared.n, N = shared.fftSize;
     if (n == 0 || cols <= 0) return false;
     const double fs = p.sampleRate;
@@ -983,7 +1240,8 @@ inline bool computeHeatmapRowBandLimited(const SharedSignalSpectrum& shared, con
     double loHz, hiHz, halfSupportSeconds;
     if (!wavelet.analyticBand(hScale, fScale, p, kernelSigmaMultiple, loHz, hiHz, halfSupportSeconds))
         return false;
-    if (!(hiHz < 0.5 * fs)) return false;
+    if (!(loHz < 0.5 * fs)) return false;
+    hiHz = std::min(hiHz, 0.5 * fs);
     const double halfSupport = std::llround(std::clamp(halfSupportSeconds * fs, 0.0, 1e7));
     if ((double)(N - n) < 2.0 * halfSupport) return false;
 
@@ -997,6 +1255,10 @@ inline bool computeHeatmapRowBandLimited(const SharedSignalSpectrum& shared, con
     const double mForCols = kBandLimitedSamplesPerColumn * (double)cols * (double)N / (double)n;
     size_t M = goodFftSizeCmplx((size_t)std::ceil(std::max(mForBand, mForCols)));
     if (M >= N) M = N; // no decimation left to gain; N is itself a cheap transform size, and >= bandBins
+    if (M > kBlockedRowMinPoints
+        && computeHeatmapRowInBlocks(shared, wavelet, hScale, fScale, cols, p, kernelSigmaMultiple, outMag, outPhase,
+                                      rawPhase, norm))
+        return true;
 
     // Band, shifted down to bin 0, times the wavelet's response. Per-thread
     // scratch: rows run concurrently on TBB workers (see wav_main.cpp's
@@ -1049,11 +1311,21 @@ inline bool computeHeatmapRowBandLimited(const SharedSignalSpectrum& shared, con
     // Phase of c at q is arg(buf[q]) + 2 pi jLo q / M. Residual mode
     // subtracts the reference carrier's 2 pi carrierHz t / fs as well, which
     // at t = q N / M combines into 2 pi q (jLo - carrierHz N / fs) / M.
-    const double carrierBins = rawPhase ? 0.0 : wavelet.referenceCarrierHz(hScale, fScale, p) * (double)N / fs;
+    const double carrierHz = wavelet.referenceCarrierHz(hScale, fScale, p);
+    const double carrierBins = rawPhase ? 0.0 : carrierHz * (double)N / fs;
     const double shiftBins = (double)jLo - carrierBins;
+    // CwtNorm::Amplitude: this path's own (untruncated) response at the
+    // carrier, so a matched tone reads its amplitude here exactly as it
+    // does on the kernel path -- see cwtRowAmplitudeGain.
+    float magScale = 1.0f;
+    if (norm == CwtNorm::Amplitude) {
+        float analytic = 0.0f;
+        wavelet.sampleAnalyticResponse(hScale, fScale, p, carrierHz, 0.0, 1, &analytic);
+        magScale = amplitudeNormFactor(0.5 * (double)analytic);
+    }
     outPhase.assign((size_t)cols, 0.0f);
     for (size_t col = 0; col < (size_t)cols; ++col) {
-        outMag[col] = std::sqrt(outMag[col]);
+        outMag[col] = std::sqrt(outMag[col]) * magScale;
         const size_t q = bestQ[col];
         if (q == SIZE_MAX) continue;
         double cycles;
@@ -1072,12 +1344,12 @@ inline void computeHeatmapRow(const SharedSignalSpectrum& shared, const MotherWa
                                double hScale, double fScale, int cols,
                                const WaveletFamilyParams& p, double kernelSigmaMultiple,
                                std::vector<float>& outMag, std::vector<float>& outPhase,
-                               bool rawPhase = false) {
+                               bool rawPhase = false, CwtNorm norm = CwtNorm::Energy) {
     if (computeHeatmapRowBandLimited(shared, wavelet, hScale, fScale, cols, p, kernelSigmaMultiple,
-                                      outMag, outPhase, rawPhase))
+                                      outMag, outPhase, rawPhase, norm))
         return;
     computeHeatmapRowViaKernel(shared, wavelet, hScale, fScale, cols, p, kernelSigmaMultiple,
-                               outMag, outPhase, rawPhase);
+                               outMag, outPhase, rawPhase, norm);
 }
 
 // Finds the scale (from `scales`, one entry per row) whose row in a
@@ -1087,7 +1359,7 @@ inline void computeHeatmapRow(const SharedSignalSpectrum& shared, const MotherWa
 // only search (Morlet's 'O' search, see wav_main.cpp's runSearchParallel)
 // from what the data actually shows, rather than from a scale dial that
 // might still be sitting at a stale or default value with no relationship
-// to this recording. Regression test: fixing search scale at whatever A/D
+// to this recording. Regression test: fixing search scale at whatever the live wavelet
 // happened to be dialed to (often still the 1.0x default, e.g. right
 // after loading a new file) let the search converge to a frequency at a
 // scale with no real resonance anywhere near it -- a "best fit" that
@@ -1099,19 +1371,34 @@ inline void computeHeatmapRow(const SharedSignalSpectrum& shared, const MotherWa
 // Returns `fallback` if `mag`/`scales` is empty or every cell in `mag` is
 // non-positive (no real signal to find a peak in yet, e.g. the heatmap
 // hasn't finished its first build).
+//
+// `rowWeights`, if given (one per row; ignored unless it has `rows`
+// entries), multiplies each row before comparing -- how wav_main.cpp ranks
+// an amplitude-normalized scalogram (CwtNorm::Amplitude) in the L2 energy
+// units the search itself scores in, by passing each row's
+// cwtRowAmplitudeGain.
 inline double bestScaleFromHeatmap(const std::vector<float>& mag, int rows, int cols,
-                                    const std::vector<double>& scales, double fallback) {
+                                    const std::vector<double>& scales, double fallback,
+                                    const std::vector<double>& rowWeights = {}) {
     if (mag.empty() || rows <= 0 || cols <= 0 || scales.empty()) return fallback;
+    const bool weighted = rowWeights.size() == (size_t)rows;
+    auto value = [&](size_t i) {
+        const size_t row = std::min(i / (size_t)cols, (size_t)rows - 1);
+        return weighted ? (double)mag[i] * rowWeights[row] : (double)mag[i];
+    };
     size_t bestIdx = 0;
-    for (size_t i = 1; i < mag.size(); ++i)
-        if (mag[i] > mag[bestIdx]) bestIdx = i;
-    if (!(mag[bestIdx] > 0.0f)) return fallback;
+    double bestValue = value(0);
+    for (size_t i = 1; i < mag.size(); ++i) {
+        const double v = value(i);
+        if (v > bestValue) { bestValue = v; bestIdx = i; }
+    }
+    if (!(bestValue > 0.0)) return fallback;
     int bestRow = std::clamp((int)(bestIdx / (size_t)cols), 0, rows - 1);
     return scales[(size_t)bestRow];
 }
 
 // ─── CWT scale axis mapping (wav_main.cpp's scalogram Y-axis) ─────────────
-// Maps a CWT "scale" (the A/D dilation factor) to/from a screen/analysis-
+// Maps a CWT "scale" (the dilation factor) to/from a screen/analysis-
 // linear axis position, in one of two conventions ('L' toggles between
 // them in the app):
 //  - frequency-linear (logAxis=false): axis position is linear in

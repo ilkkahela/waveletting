@@ -1,7 +1,7 @@
 #pragma once
 
 // Shared debounce check pulled out of wav_main.cpp's main loop -- both the
-// A/D/Z/X wavelet-shape settle (kHorizSettleSeconds) and the scalogram-hover
+// Z/X wavelet-shape settle (kHorizSettleSeconds) and the scalogram-hover
 // settle (kHoverSettleSeconds) reduce to the same question: has it been at
 // least `settleSeconds` since the tracked value last changed? Pure function
 // of its four arguments (no I/O, no SDL dependency -- `now`/`changeTick`/

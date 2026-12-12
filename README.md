@@ -18,10 +18,9 @@ recording: where it rings, how loudly, and in what phase.*
 It's built for looking closely at short, specific stretches of signal
 rather than for producing spectrograms in bulk:
 
-- **Everything is live.** Pan, zoom, dilate the wavelet (`A`/`D`), retune
-  it (`Z`/`X`), or switch between Morlet and Mexican hat (Space). The
-  scalogram rebuilds on background threads while the UI keeps running at
-  full frame rate.
+- **Everything is live.** Pan, zoom, retune the wavelet (`Z`/`X`), or
+  switch between Morlet and Mexican hat (Space). The scalogram rebuilds on
+  background threads while the UI keeps running at full frame rate.
 - **Phase you can read.** The convolution band and the scalogram are
   coloured by *carrier-relative* phase. When the wavelet matches a tone,
   the hue holds still. When it is slightly off, the hue drifts at exactly
@@ -122,21 +121,30 @@ file of your own will do.
 | `Home` | Reset the view, including the wavelet panel's and scalogram's own axes |
 | `Tab` | Scalogram fullscreen (hides the left panels and all overlays) |
 | `Space` | Switch mother wavelet: Morlet ↔ Mexican hat |
-| `A` / `D` | Dilate the wavelet: wider envelope and proportionally lower pitch, or the reverse |
-| `Z` / `X` | Raise / lower the reference frequency (Morlet only) |
+| `Z` / `X` | More / fewer cycles in the wavelet: sharper pitch, or sharper timing (Morlet only) |
 | `O` | Search for the scale and frequency with the highest convolution peak, and apply it |
 | `W` / `S` | Wavelet panel display gain |
 | `1`–`9` | Scalogram gamma: 1 = peaks only, 5 = default, 9 = lights up the darkest parts |
 | `L` | Scalogram Y axis: log(scale) or linear frequency (chirps become straight lines) |
 | `F6` / `F7` / `F8` | Scalogram row resolution: coarse (16px), medium (4px), pixel-perfect |
 | `H` | Phase colours: carrier-relative residual or raw absolute phase (pywavelet style) |
+| `N` | Scalogram brightness: equal amplitude (default) or L2 energy (pywavelet style) |
 | `G` | Toggle the background grid |
 | `M` | Toggle overlay / split-panel view |
 | `+` / `-` | Antialiasing quality (4× / 8× / 16×) |
 
+The scalogram always covers 20 Hz to 20 kHz, or up to just below half the
+sample rate for low-rate files. To change that or any other limit, edit the
+constants at the top of `src/ranges.hpp` and rebuild. `kMaxWaveletSeconds`
+there trades memory for frequency detail in the lowest rows.
+
 In the wavelet panel, blue is the real part, pink is the Hilbert
 (imaginary) part, and orange is the hovered scale. In the scalogram,
-brightness is resonance strength and hue is phase.
+brightness is resonance strength and hue is phase. By default each scale
+is scaled so a tone reads its own amplitude, so equally loud tones draw
+equally bright ridges at any frequency. `N` switches to pywavelet's L2
+energy scaling, where white noise is flat across scales instead and a
+tone's ridge grows with the square root of its period.
 
 ## Tests
 

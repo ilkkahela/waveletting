@@ -25,16 +25,19 @@ at that point.
 
 Two mother-wavelet families are built in, toggled with Space:
 
-- **Morlet**: a Gaussian-enveloped cosine. `Z`/`X` tune its reference
-  frequency.
+- **Morlet**: a Gaussian-enveloped cosine. `Z`/`X` change how many cycles
+  fit under the envelope: more cycles give sharper pitch and blurrier
+  timing, fewer the reverse. In the wavelet panel the envelope keeps its
+  width, so the pitch moves; in the scalogram every row keeps its frequency
+  and the envelope changes width instead.
 - **Mexican hat** (Ricker): the negative second derivative of a Gaussian.
   It is a fixed shape with no parameter of its own, so `Z`/`X` do nothing
   while it is active.
 
-`A`/`D` dilate either one: they widen or narrow the envelope *and*
-proportionally lower or raise its pitch, which is a true wavelet dilation.
-This is the scalogram's Y axis, so `A`/`D` only move where you are on it
-and need no recompute.
+Either one can be dilated: widening the envelope *and* proportionally
+lowering its pitch, which is a true wavelet dilation. That is the
+scalogram's Y axis, so there is no key for it. Hover a row to see its
+wavelet and what it finds in the recording.
 
 The families implement the `MotherWavelet` interface in
 `src/mother_wavelet.hpp` and register themselves in
@@ -74,6 +77,17 @@ difference and cites the literature behind it (Delprat et al. 1992).
 
 ## CWT scalogram
 
+- The Y axis always runs from 20 Hz to 20 kHz, whichever wavelet is selected
+  and however `Z`/`X` have tuned it. Only a low sample rate changes that: the
+  top stays just below half the sample rate, since anything above would be
+  aliases (an 8 kHz file tops out at 3800 Hz). These limits, and those for
+  `Z`/`X`, `W`/`S` and wavelet length, are the named constants at the top of
+  `src/ranges.hpp`.
+- No wavelet is longer than `kMaxWaveletSeconds` (4 s), which bounds memory:
+  the recording is zero-padded by that much before its FFT. It only matters
+  low down with many cycles. A row that would need a longer wavelet keeps its
+  frequency and uses as many cycles as fit, so after many `Z` presses the
+  bottom rows are less sharp in pitch than the rest.
 - 256 scales, each convolved against the *entire* recording and binned down
   to a fixed-resolution (2048-column) heatmap texture. `L` switches the Y
   axis between log(scale) and linear frequency, and `F6`/`F7`/`F8` change
@@ -87,6 +101,26 @@ difference and cites the literature behind it (Delprat et al. 1992).
   peak-normalized like the display kernel, so a wider scale doesn't win
   just from having more energy in more samples. What lights up is genuine
   resonance with the signal.
+- Both built-in wavelets are applied through the exact formula of their
+  frequency response rather than as sampled kernels (`MorletAnalyticResponse`
+  and `MexicanHatAnalyticResponse` in `wavelet.hpp`). That matters near the
+  top, where a Mexican hat at 20 kHz is only about three samples long in a
+  44.1 kHz file: sampled, it showed an 18 kHz tone at 15 kHz. The response is
+  cut at half the sample rate, which leaves a click a faint tail in the top
+  rows. Rows with a wide band are computed in short blocks, which keeps every
+  core busy on long recordings. Custom wavelets without a formula still use
+  the sampled kernel.
+- The convolution band, amplitude and phase panels are one such row, computed
+  by the same function, so they always agree with the row being hovered.
+- The scalogram then divides each row by that kernel's gain at its own
+  reference frequency (`CwtNorm::Amplitude` in `wavelet.hpp`), so a tone of
+  amplitude *a* reads *a* at whatever scale it sits. Without that step, a
+  tone's coefficient grows as sqrt(scale): the two equally loud halves of
+  `samples/80hz_abrupt_700hz.wav` come out about 3x apart, and after the
+  display gamma the 700 Hz ridge is nearly invisible. This is MATLAB `cwt`'s
+  default (L1) behaviour. `N` switches back to plain L2 energy, the
+  pywavelet convention, where white noise is flat across scales instead.
+  The `O` search always scores with L2 energy.
 - The FFT convolution (PocketFFT, single precision, real input) transforms
   the whole recording once per file load and reuses that spectrum for every
   row and search candidate. For a kernel much shorter than the recording,
@@ -97,7 +131,7 @@ difference and cites the literature behind it (Delprat et al. 1992).
 ## Non-blocking recompute
 
 Both the scalogram build and the convolution/wavelet rebuild triggered by
-`A`/`D`/`Z`/`X` run on background threads, not the render/event thread.
+`Z`/`X` run on background threads, not the render/event thread.
 Panning, zooming, further key presses and the hover crosshair keep working
 at full frame rate while either is in flight. A `[recomputing...]` tag and
 the scalogram's `building...` label show which one is active.

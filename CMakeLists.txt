@@ -7,7 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # No build type set otherwise defaults to unoptimized (-O0): fine for the
 # rendering path, but the wavelet-scale recompute (a whole-recording FFT
 # convolution, see wavelet.hpp) goes from ~350ms to ~3.5s without
-# optimization, which is long enough to feel like a hang when A/D settle.
+# optimization, which is long enough to feel like a hang when Z/X settle.
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
@@ -159,7 +159,7 @@ target_link_libraries(heat_color_test PRIVATE GTest::gtest_main)
 enable_sanitizers(heat_color_test)
 
 # settle_timer.hpp/concurrency_limits.hpp: two small pure helpers pulled out
-# of wav_main.cpp's main loop (the A/D/Z/X + hover debounce check, and the
+# of wav_main.cpp's main loop (the Z/X + hover debounce check, and the
 # TBB parallelism cap) so their edge cases are unit-tested directly instead
 # of only ever being exercised by hand while running the app.
 add_executable(settle_timer_test tests/settle_timer_test.cpp)
@@ -169,6 +169,12 @@ enable_sanitizers(settle_timer_test)
 add_executable(concurrency_limits_test tests/concurrency_limits_test.cpp)
 target_link_libraries(concurrency_limits_test PRIVATE GTest::gtest_main)
 enable_sanitizers(concurrency_limits_test)
+
+# ranges.hpp: the app's fixed limits (scalogram frequency range and so on) and
+# how the top of the scalogram gives way to a low sample rate.
+add_executable(ranges_test tests/ranges_test.cpp)
+target_link_libraries(ranges_test PRIVATE GTest::gtest_main)
+enable_sanitizers(ranges_test)
 
 # wavelet.hpp is pure logic too (mother-wavelet kernel generation + FFT
 # convolution) -- no SDL involved, so it's headless/CI-safe the same way
@@ -209,5 +215,6 @@ gtest_discover_tests(panel_layout_test)
 gtest_discover_tests(heat_color_test)
 gtest_discover_tests(settle_timer_test)
 gtest_discover_tests(concurrency_limits_test)
+gtest_discover_tests(ranges_test)
 gtest_discover_tests(wavelet_test)
 gtest_discover_tests(heatmap_fullscreen_hud_test)

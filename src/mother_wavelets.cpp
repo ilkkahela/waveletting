@@ -81,6 +81,20 @@ public:
         double sigmaT = p.baseSigmaSeconds * hScale;
         return std::numbers::sqrt2 / (2.0 * kPi * sigmaT);
     }
+
+    bool analyticBand(double hScale, double /*fScale*/, const WaveletFamilyParams& p, double sigmaMultiple,
+                      double& loHz, double& hiHz, double& halfSupportSeconds) const override {
+        const double sigmaT = p.baseSigmaSeconds * hScale;
+        MexicanHatAnalyticResponse(p.sampleRate, sigmaT).band(loHz, hiHz);
+        halfSupportSeconds = sigmaMultiple * sigmaT;
+        return true;
+    }
+
+    void sampleAnalyticResponse(double hScale, double /*fScale*/, const WaveletFamilyParams& p,
+                                double startHz, double stepHz, size_t count, float* out) const override {
+        const MexicanHatAnalyticResponse r(p.sampleRate, p.baseSigmaSeconds * hScale);
+        for (size_t i = 0; i < count; ++i) out[i] = (float)r.at(startHz + (double)i * stepHz);
+    }
 };
 MOTHER_WAVELET_REGISTER(MexicanHatWavelet);
 
