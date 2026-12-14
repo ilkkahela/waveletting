@@ -98,11 +98,28 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(TBB)
 
+# zstd compresses the .cwt files --cwtdump writes (cwt_file.hpp). Only its
+# static library is built: no command-line tool, no tests, no threads, no
+# support for reading its pre-1.0 formats.
+set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(ZSTD_MULTITHREAD_SUPPORT OFF CACHE BOOL "" FORCE)
+set(ZSTD_LEGACY_SUPPORT OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    zstd
+    GIT_REPOSITORY https://github.com/facebook/zstd.git
+    GIT_TAG        v1.5.7
+    GIT_SHALLOW    TRUE
+    SOURCE_SUBDIR  build/cmake
+)
+FetchContent_MakeAvailable(zstd)
+
 add_executable(waveletting
     src/wav_main.cpp
     src/mother_wavelets.cpp
 )
-target_link_libraries(waveletting PRIVATE SDL3::SDL3 TBB::tbb pocketfft)
+target_link_libraries(waveletting PRIVATE SDL3::SDL3 TBB::tbb pocketfft libzstd_static)
 enable_sanitizers(waveletting)
 
 # On Windows, copy the SDL3 and TBB DLLs next to the executable -- PocketFFT
@@ -185,6 +202,12 @@ add_executable(wavelet_test tests/wavelet_test.cpp src/mother_wavelets.cpp)
 target_link_libraries(wavelet_test PRIVATE GTest::gtest_main TBB::tbb pocketfft)
 enable_sanitizers(wavelet_test)
 
+# cwtdump.hpp: the headless --cwtdump command (argument parsing, .npy header,
+# and the array itself at a small size).
+add_executable(cwtdump_test tests/cwtdump_test.cpp src/mother_wavelets.cpp)
+target_link_libraries(cwtdump_test PRIVATE GTest::gtest_main TBB::tbb pocketfft libzstd_static)
+enable_sanitizers(cwtdump_test)
+
 # heatmap_fullscreen_hud_test can't call into wav_main.cpp (it's a
 # monolithic main(), not extracted testable functions -- see the comment
 # block above), so it reads wav_main.cpp's own source text at runtime and
@@ -217,4 +240,5 @@ gtest_discover_tests(settle_timer_test)
 gtest_discover_tests(concurrency_limits_test)
 gtest_discover_tests(ranges_test)
 gtest_discover_tests(wavelet_test)
+gtest_discover_tests(cwtdump_test)
 gtest_discover_tests(heatmap_fullscreen_hud_test)

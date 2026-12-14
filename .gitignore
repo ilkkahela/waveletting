@@ -14,6 +14,8 @@ __pycache__/
 # signals listed below are part of the repository; any other WAV you drop
 # into samples/ or the repo root stays local.
 /*.wav
+/*.npy
+/*.cwt
 /*.png
 /samples/*.wav
 !/samples/50to880chirp.wav

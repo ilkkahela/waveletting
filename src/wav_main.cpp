@@ -8,6 +8,7 @@
 #include "panel_layout.hpp"
 #include "settle_timer.hpp"
 #include "concurrency_limits.hpp"
+#include "cwtdump.hpp"
 #include "ranges.hpp"
 
 #include <algorithm>
@@ -126,15 +127,22 @@ static std::string fmtTime(double seconds) {
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 int main(int argc, char* argv[]) {
+    if (wantsCwtDump(argc, argv)) return runCwtDump(argc, argv); // no window: see cwtdump.hpp
     if (argc < 2 || std::string_view(argv[1]) == "-h" || std::string_view(argv[1]) == "--help") {
         std::fprintf(argc < 2 ? stderr : stdout,
             "usage: %s <file.wav>\n"
+            "       %s --cwtdump <file.wav> -o <file.cwt> [--width W] [--height H]\n"
             "\n"
             "Opens a WAV file (8/16/24/32-bit PCM or 32-bit float, any channel count)\n"
             "in the CWT explorer. Try one of the bundled test signals, e.g.\n"
             "  %s samples/50to880chirp.wav\n"
-            "Press F1 in the window for the list of controls.\n",
-            argv[0], argv[0]);
+            "Press F1 in the window for the list of controls.\n"
+            "\n"
+            "--cwtdump opens no window: it writes the scalogram as a NumPy array of\n"
+            "complex64, plus a list of its frequencies and times, into one\n"
+            "zstd-compressed tar. Progress goes to stderr. --width (time) and --height\n"
+            "(frequency) set its size, by default %d x %d.\n",
+            argv[0], argv[0], argv[0], kCwtDumpCols, kCwtDumpRows);
         return argc < 2 ? 2 : 0;
     }
     const std::string wav_path = argv[1];

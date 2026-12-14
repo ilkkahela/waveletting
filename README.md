@@ -48,7 +48,7 @@ tone starts, the amplitude drops away and the phase turns to noise.*
 - A C++23 compiler (GCC 13+ or Clang 16+)
 - Git (dependencies are downloaded at configure time)
 
-SDL3, PocketFFT, TBB and GoogleTest are fetched and built automatically
+SDL3, PocketFFT, TBB, zstd and GoogleTest are fetched and built automatically
 with CMake's `FetchContent`, so there is nothing else to install by hand.
 
 On Linux, SDL3 is built from source and needs the windowing-system
@@ -92,6 +92,58 @@ about ten times slower unoptimized.
 Any 8/16/24/32-bit PCM or 32-bit float WAV file works, mono or
 multi-channel (channels are downmixed to mono). Press **F1** in the window
 for the list of controls.
+
+### Save the scalogram as numbers
+
+```sh
+./build/waveletting --cwtdump samples/50to880chirp.wav -o chirp.cwt
+```
+
+This opens no window. It writes a 7680 × 4320 scalogram with a progress bar on
+stderr. `--width` (columns, time) and `--height` (rows, frequency) change the
+size, e.g. `--width 15360 --height 8640` for 16K, which makes the file four
+times bigger and the run about five times longer. A `.cwt` file is a
+zstd-compressed tar of two ordinary files:
+
+- `scalogram.json`: the wavelet used, the frequency of every row, the time of
+  every column, and the recording's name, length and sample rate
+- `scalogram.npy`: a NumPy array of `complex64`, 8 bytes a value (265 MB
+  unpacked at the default size, 1.06 GB at 16K; at most 8.6 GB, a tar limit)
+
+`tar --zstd -xf chirp.cwt` unpacks it. Python 3.14 and later can read it
+directly:
+
+```python
+import io
+import json
+import tarfile
+import numpy as np
+
+with tarfile.open("chirp.cwt", "r:zst") as t:
+    meta = json.load(t.extractfile("scalogram.json"))
+    z    = np.load(io.BytesIO(t.extractfile("scalogram.npy").read()))
+
+amplitude, phase = np.abs(z), np.angle(z)   # both (4320, 7680)
+hz   = np.array(meta["frequencies_hz"])     # one per row, highest first
+time = np.array(meta["times_s"])            # one per column, its middle
+```
+
+That holds the array in memory twice while loading. For a big dump, unpack it
+with `tar` and open it with `np.load("scalogram.npy", mmap_mode="r")`, which
+reads only the parts you use.
+
+The wavelet is the shortest Morlet the app allows (1 cycle per sigma), for
+the sharpest timing. Rows are evenly spaced in log frequency, from 20 kHz (or
+95% of half the sample rate, if that is lower) down to 20 Hz. Each column
+covers an equal share of the recording and holds its loudest moment.
+Amplitudes are the real ones: a tone reads its own amplitude. Phase is the
+wave's own at the middle of the column: 0 at a crest, ±π in a trough. The
+default size and the wavelet are the `kCwtDump…` constants in
+`src/ranges.hpp`. A recording with fewer samples than the width has nothing
+new to put in the extra columns: they repeat their neighbors.
+
+Nothing is rounded, so a `.cwt` is only slightly smaller than its contents:
+the last digits of the numbers are close to random and don't compress.
 
 ## Sample files
 

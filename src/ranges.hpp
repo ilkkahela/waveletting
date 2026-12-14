@@ -52,12 +52,23 @@ inline constexpr double kWaveletHalfWidthSigmas = 4.0;
 inline constexpr float kMinDisplayGain = 0.0025f;
 inline constexpr float kMaxDisplayGain = 20.0f;
 
+// --cwtdump: default size of the array it writes (--width and --height
+// change it), and its Morlet's cycles per sigma.
+// One is the fewest the app allows, for the sharpest timing: a click spreads
+// over about 2.4 periods of each row's own frequency. The price is pitch: a
+// steady tone spreads over about half an octave. Raise it to trade back.
+inline constexpr int kCwtDumpCols = 7680;
+inline constexpr int kCwtDumpRows = 4320;
+inline constexpr double kCwtDumpCyclesPerSigma = 1.0;
+
 static_assert(0.0 < kScalogramMinHz && kScalogramMinHz < kScalogramMaxHz);
 static_assert(0.0 < kMaxNyquistFraction && kMaxNyquistFraction < 1.0);
 static_assert(0.0 < kMinCyclesPerSigma && kMinCyclesPerSigma < kMaxCyclesPerSigma);
 static_assert(kMaxWaveletSeconds / (2.0 * kWaveletHalfWidthSigmas) * kScalogramMinHz >= kMinCyclesPerSigma,
               "kMaxWaveletSeconds is too short to fit a proper wavelet at kScalogramMinHz");
 static_assert(0.0f < kMinDisplayGain && kMinDisplayGain < kMaxDisplayGain);
+static_assert(kCwtDumpCols >= 1 && kCwtDumpRows >= 2);
+static_assert(kMinCyclesPerSigma <= kCwtDumpCyclesPerSigma && kCwtDumpCyclesPerSigma <= kMaxCyclesPerSigma);
 
 // ─── Derived from the above ──────────────────────────────────────────────────
 
