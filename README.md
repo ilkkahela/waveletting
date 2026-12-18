@@ -15,6 +15,17 @@ one scale (726 Hz). The orange trace in the wavelet panel is the Morlet
 wavelet at that scale, and the panels below show what it finds in the
 recording: where it rings, how loudly, and in what phase.*
 
+![waveletting analysing a photo of bare birches on a lake shore: the photo at the top left, the curve of one pixel's amplitude at every scale below it, and on the right the photo's lines and edges at a wavelength of 13.8 px, coloured by phase](docs/2d_image_screenshot.png)
+
+*Above: the same idea applied to a photo, birches on a lake shore. The large
+panel shows what the photo holds at one size, here a wavelength of 13.8 px:
+thin branches and leaves light up, thick trunks show only their outlines,
+and the smooth sky stays black. Red is a bright line or blob, green an edge,
+blue a dark one. The curve at the lower left covers every size at one pixel,
+on the grassy bank in the water. It peaks at a wavelength of 180 px, which
+matches a feature about 115 px across: the bank itself. See
+[Images](#images).*
+
 It's built for looking closely at short, specific stretches of signal
 rather than for producing spectrograms in bulk:
 
@@ -225,15 +236,14 @@ least 9 px on its shorter side.
 
 ### The image window
 
-![waveletting analysing a photo of bare birches on a lake shore: the photo at the top left, the curve of one pixel's amplitude at every scale below it, and on the right the photo's lines and edges at a wavelength of 13.8 px, coloured by phase](docs/2d_image_screenshot.png)
-
-The large panel is the *slice*: the transform at one scale. Brightness is
-amplitude, each scale to its own peak. Beside it are the image itself, the
-*profile* (the hovered pixel's amplitude at every scale, so its peak tells
-the size of what is there) and a readout. The profile's amplitude axis is
-linear from 0 and fits each pixel's own peak: compare pixels by its numbers,
-not by the curve's height. The window opens on the middle scale while the
-others are computed in the background.
+The window is pictured [at the top of this page](#waveletting). The large
+panel is the *slice*: the transform at one scale. Brightness is amplitude,
+each scale to its own peak. Beside it are the image itself, the *profile*
+(the hovered pixel's amplitude at every scale, so its peak tells the size of
+what is there) and a readout. The profile's amplitude axis is linear from 0
+and fits each pixel's own peak: compare pixels by its numbers, not by the
+curve's height. The window opens on the middle scale while the others are
+computed in the background.
 
 | Input | Effect |
 |---|---|
