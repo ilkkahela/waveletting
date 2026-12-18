@@ -8,8 +8,10 @@
 #include "panel_layout.hpp"
 #include "settle_timer.hpp"
 #include "concurrency_limits.hpp"
-#include "cwtdump.hpp"
+#include "cwtdump_command.hpp"
+#include "image_main.hpp"
 #include "ranges.hpp"
+#include "ui_style.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -61,15 +63,8 @@ struct Series {
 
 // ─── Text ─────────────────────────────────────────────────────────────────────
 
-// Single color for all on-screen text (labels, readouts, HUD panels, help
-// screen) so nothing clashes with the cursor time readout's color.
-constexpr SDL_Color kTextColor{210, 210, 230, 255};
-
-// Single shared size for every on-screen text element (labels, readouts,
-// HUD panels, help screen, hint, legend) -- twice SDL_RenderDebugText's
-// native SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE -- so nothing on screen reads
-// at a different scale from anything else.
-constexpr float kUiTextScale = 2.0f;
+// kTextColor and kUiTextScale come from ui_style.hpp, shared with the image
+// window.
 
 // ─── Legend ───────────────────────────────────────────────────────────────────
 
@@ -127,25 +122,44 @@ static std::string fmtTime(double seconds) {
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 int main(int argc, char* argv[]) {
-    if (wantsCwtDump(argc, argv)) return runCwtDump(argc, argv); // no window: see cwtdump.hpp
+    if (wantsCwtDump(argc, argv)) return runCwtDumpCommand(argc, argv); // no window: see cwtdump_command.hpp
     if (argc < 2 || std::string_view(argv[1]) == "-h" || std::string_view(argv[1]) == "--help") {
         std::fprintf(argc < 2 ? stderr : stdout,
-            "usage: %s <file.wav>\n"
+            "usage: %s <file.wav | image>\n"
             "       %s --cwtdump <file.wav> -o <file.cwt> [--width W] [--height H]\n"
+            "                [--wavelet morlet|mexican-hat] [--cycles C]\n"
+            "       %s --cwtdump <image> -o <file.cwt> [--per-octave N]\n"
             "\n"
             "Opens a WAV file (8/16/24/32-bit PCM or 32-bit float, any channel count)\n"
             "in the CWT explorer. Try one of the bundled test signals, e.g.\n"
             "  %s samples/50to880chirp.wav\n"
+            "An image (PNG, JPEG, BMP, GIF, QOI, ...) opens in the image explorer\n"
+            "instead: its 2D wavelet transform, a scale at a time, e.g.\n"
+            "  %s samples/blobs.png\n"
             "Press F1 in the window for the list of controls.\n"
             "\n"
             "--cwtdump opens no window: it writes the scalogram as a NumPy array of\n"
             "complex64, plus a list of its frequencies and times, into one\n"
             "zstd-compressed tar. Progress goes to stderr. --width (time) and --height\n"
-            "(frequency) set its size, by default %d x %d.\n",
-            argv[0], argv[0], argv[0], kCwtDumpCols, kCwtDumpRows);
+            "(frequency) set its size, by default %d x %d. --wavelet picks the wavelet,\n"
+            "Morlet by default; --cycles sets the Morlet's cycles per sigma, %g to %g:\n"
+            "more is sharper in pitch, blurrier in time (default %g, the sharpest timing).\n"
+            "\n"
+            "Given an image (PNG, JPEG, BMP, GIF, QOI, ...), --cwtdump writes its 2D\n"
+            "monogenic Mexican hat transform instead: float32 e, o1, o2 for every pixel\n"
+            "at every scale, from 2.1 px to half the shorter side, %d scales per octave\n"
+            "unless --per-octave says otherwise (%d to %d).\n",
+            argv[0], argv[0], argv[0], argv[0], argv[0], kCwtDumpCols, kCwtDumpRows, kMinCyclesPerSigma, kMaxCyclesPerSigma,
+            kCwtDumpCyclesPerSigma, kImageScalesPerOctave, kMinImageScalesPerOctave, kMaxImageScalesPerOctave);
         return argc < 2 ? 2 : 0;
     }
     const std::string wav_path = argv[1];
+    // Anything but a WAV file is tried as an image (image_main.hpp), by its
+    // first bytes, not its name. A file that won't open is left to the WAV
+    // reader's own error.
+    bool isWav = true;
+    try { isWav = looksLikeWav(wav_path); } catch (const std::runtime_error&) {}
+    if (!isWav) return runImageViewer(wav_path);
 
     wav::WavData wd;
     try { wav::WavReader reader; wd = reader.read(wav_path); }
@@ -2436,7 +2450,7 @@ int main(int argc, char* argv[]) {
         const int kSSInteractiveEff = clampSS(kSSInteractive);
 
         // ── Background ────────────────────────────────────────────────────────
-        constexpr SDL_Color bg{10, 10, 16, 255};
+        constexpr SDL_Color bg = kBackgroundColor;
         SDL_SetRenderDrawColor(renderer, bg.r, bg.g, bg.b, bg.a);
         SDL_RenderClear(renderer);
 

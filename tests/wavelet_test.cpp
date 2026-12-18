@@ -6,7 +6,9 @@
 
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -1653,3 +1655,64 @@ TEST(RunPeakAmplitudeSearch, MorletFixedAtTheHeatmapsOwnScaleFindsAFarBetterPeak
            "fixing it at the heatmap's own resonant scale";
 }
 
+
+// ── waveletReachSeconds ─────────────────────────────────────────────────────
+
+namespace {
+
+// As in cwtdump.hpp: with both reference values at 1, hScale is the
+// envelope's sigma in seconds and fScale the Morlet's cycles per sigma.
+WaveletFamilyParams UnitParams(double sampleRate) { return {sampleRate, 1.0, 1.0}; }
+
+// Where a Gaussian envelope falls to `level` of its peak, in sigmas.
+double GaussianReachSigmas(double level) { return std::sqrt(2.0 * std::log(1.0 / level)); }
+
+} // namespace
+
+TEST(WaveletReachSeconds, AMorletReachesWhereItsGaussianEnvelopeDoes) {
+    const double sigma = 5.0 / 1000.0; // 5 cycles per sigma at 1 kHz
+    for (double level : {0.1, 0.01, 1e-4}) {
+        const std::optional<double> reach = waveletReachSeconds(WaveletByName("MORLET"), sigma, 5.0, UnitParams(48000.0), level);
+        ASSERT_TRUE(reach) << level;
+        EXPECT_NEAR(*reach, GaussianReachSigmas(level) * sigma, 0.01 * *reach) << level;
+    }
+}
+
+TEST(WaveletReachSeconds, TheMexicanHatsAnalyticTailsReachFarther) {
+    // Its spectrum peaks at 112 Hz, and its band ends far below Nyquist.
+    const double sigma = 0.002;
+    const std::optional<double> reach = waveletReachSeconds(WaveletByName("MEXICAN HAT"), sigma, 1.0, UnitParams(48000.0), 0.01);
+    ASSERT_TRUE(reach);
+    EXPECT_GT(*reach, 5.5 * sigma);
+    EXPECT_LT(*reach, 6.1 * sigma);
+}
+
+TEST(WaveletReachSeconds, ABandCutAtNyquistRingsOn) {
+    // A 1-cycle Morlet at 20 kHz: its band runs to 39 kHz.
+    const double sigma = 1.0 / 20000.0;
+    const std::optional<double> cut = waveletReachSeconds(WaveletByName("MORLET"), sigma, 1.0, UnitParams(44100.0), 0.01);
+    const std::optional<double> whole = waveletReachSeconds(WaveletByName("MORLET"), sigma, 1.0, UnitParams(192000.0), 0.01);
+    ASSERT_TRUE(cut);
+    ASSERT_TRUE(whole);
+    EXPECT_GT(*cut, 20.0 * sigma);
+    EXPECT_NEAR(*whole, GaussianReachSigmas(0.01) * sigma, 0.01 * *whole);
+}
+
+TEST(WaveletReachSeconds, LongerAtALowerLevelAndHalfAsLongAtTwiceTheFrequency) {
+    for (const auto& [name, fScale] : {std::pair{"MORLET", 3.0}, std::pair{"MEXICAN HAT", 1.0}}) {
+        const MotherWavelet& w = WaveletByName(name);
+        const double sigma = 0.004;
+        const std::optional<double> r = waveletReachSeconds(w, sigma, fScale, UnitParams(48000.0), 0.01);
+        const std::optional<double> lower = waveletReachSeconds(w, sigma, fScale, UnitParams(48000.0), 0.001);
+        const std::optional<double> higher = waveletReachSeconds(w, sigma / 2.0, fScale, UnitParams(48000.0), 0.01);
+        ASSERT_TRUE(r && lower && higher) << name;
+        EXPECT_GT(*lower, *r * 1.05) << name;
+        EXPECT_NEAR(*higher, *r / 2.0, 0.01 * *r) << name;
+    }
+}
+
+TEST(WaveletReachSeconds, RefusesALevelOutsideZeroToOneOrNoSampleRate) {
+    for (double level : {0.0, 1.0, -0.5, 2.0, std::numeric_limits<double>::quiet_NaN()})
+        EXPECT_FALSE(waveletReachSeconds(WaveletByName("MORLET"), 0.01, 5.0, UnitParams(48000.0), level)) << level;
+    EXPECT_FALSE(waveletReachSeconds(WaveletByName("MORLET"), 0.01, 5.0, UnitParams(0.0), 0.01));
+}

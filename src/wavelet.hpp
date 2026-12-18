@@ -27,6 +27,7 @@
 #include <limits>
 #include <memory>
 #include <numbers>
+#include <optional>
 #include <vector>
 
 #include <pocketfft_hdronly.h>
@@ -1350,6 +1351,87 @@ inline void computeHeatmapRow(const SharedSignalSpectrum& shared, const MotherWa
         return;
     computeHeatmapRowViaKernel(shared, wavelet, hScale, fScale, cols, p, kernelSigmaMultiple,
                                outMag, outPhase, rawPhase, norm);
+}
+
+// How long after a click a scalogram row still reads at least `level` (0 to
+// 1) of that click's own peak, in seconds. The same distance either side of
+// the click, and so also how far a row's values near either end of a
+// recording are shaped by that end: the cone of influence (Torrence & Compo
+// 1998, section 3g) at that level.
+//
+// Measured, not derived from sigma: it is the row's own response, cut at
+// Nyquist the way computeHeatmapRowBandLimited cuts it, taken back to the
+// time domain. That matters where a closed form would mislead: a Morlet
+// reaches 1% at 3.03 sigma, but the analytic Mexican hat's tails die out
+// only as a power of t (1% at 5.8 sigma, 0.01% at 25), and a row whose band
+// is cut at Nyquist rings on as ~1/t (the 20 kHz row of a 1-cycle Morlet at
+// 44.1 kHz reaches 1% at 96 samples, about 44 sigma).
+//
+// nullopt if the family has no closed-form response (analyticBand), if the
+// whole band lies above Nyquist, if `level` is outside (0, 1), or if there is
+// no sample rate.
+inline std::optional<double> waveletReachSeconds(const MotherWavelet& wavelet, double hScale, double fScale,
+                                                 const WaveletFamilyParams& p, double level) {
+    double loHz, hiHz, sigmaSeconds;
+    // At a sigmaMultiple of 1 the half-support is one envelope sigma: a
+    // first guess at the time scale.
+    if (!(level > 0.0 && level < 1.0) || !(p.sampleRate > 0.0)
+        || !wavelet.analyticBand(hScale, fScale, p, 1.0, loHz, hiHz, sigmaSeconds))
+        return std::nullopt;
+    hiHz = std::min(hiHz, 0.5 * p.sampleRate);
+    if (!(loHz < hiHz) || !(sigmaSeconds > 0.0) || !std::isfinite(sigmaSeconds)) return std::nullopt;
+
+    // The response is sampled every 1/span Hz, so its inverse transform is
+    // the envelope over a circular span of `span` seconds, from -span/2 to
+    // span/2. The span doubles until the outer half of each side is below a
+    // quarter of `level`: then wraparound from beyond it moves the result by
+    // well under 1% (measured against a margin of a tenth, which costs ~15x
+    // as much on a ~1/t tail). The envelope gets at least kMinPoints samples
+    // across the span, so a short reach is still found to a small fraction
+    // of itself, and more only where the band needs them: an inverse
+    // transform holds no more frequencies than it has points.
+    // Double precision, so a low `level` isn't lost in rounding.
+    using Plan = pocketfft::detail::pocketfft_c<double>;
+    constexpr size_t kMinPoints = 1024;
+    constexpr double kOuterMargin = 0.25;
+    constexpr size_t kMaxBins = size_t{1} << 20; // gives up widening past this
+    std::vector<float> response;
+    std::vector<std::complex<double>> env;
+    for (double span = 16.0 * sigmaSeconds;; span *= 2.0) {
+        const size_t bins = (size_t)std::floor((hiHz - loHz) * span) + 1;
+        const size_t M = goodFftSizeCmplx(std::max(bins, kMinPoints));
+        response.resize(bins);
+        wavelet.sampleAnalyticResponse(hScale, fScale, p, loHz, 1.0 / span, bins, response.data());
+        env.assign(M, 0.0);
+        for (size_t b = 0; b < bins; ++b) env[b] = response[b];
+        // Starting the band at bin 0 rather than at loHz only turns the
+        // phase; the magnitude is the same.
+        pocketfft::detail::get_plan<Plan>(M)->exec(reinterpret_cast<pocketfft::detail::cmplx<double>*>(env.data()),
+                                                   1.0, /*forward=*/false);
+
+        // The response is real, so the envelope is symmetric about the
+        // click: t >= 0 (q from 0 to M/2) is enough.
+        const size_t half = M / 2;
+        double peak = 0.0, outer = 0.0;
+        for (size_t q = 0; q <= half; ++q) {
+            const double a = std::abs(env[q]);
+            peak = std::max(peak, a);
+            if (q >= half / 2) outer = std::max(outer, a);
+        }
+        if (!(peak > 0.0)) return std::nullopt;
+        const double threshold = level * peak;
+        if (outer >= kOuterMargin * threshold && bins < kMaxBins) continue;
+
+        // The last sample at or above the threshold, then the crossing
+        // between it and the next one, interpolated in log magnitude (exact
+        // for an exponential, close for a Gaussian's tail).
+        size_t last = 0;
+        for (size_t q = 0; q <= half; ++q)
+            if (std::abs(env[q]) >= threshold) last = q;
+        const double a = std::abs(env[last]), b = std::abs(env[last + 1]);
+        const double frac = b > 0.0 && a > b ? std::clamp(std::log(a / threshold) / std::log(a / b), 0.0, 1.0) : 0.0;
+        return ((double)last + frac) * span / (double)M;
+    }
 }
 
 // Finds the scale (from `scales`, one entry per row) whose row in a

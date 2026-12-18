@@ -115,11 +115,35 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(zstd)
 
+# SDL3_image decodes the images --cwtdump analyzes (image_reader.hpp). Pinned
+# to the newest 3.2.x release, which needs SDL 3.2.6 or later (3.2.10 above).
+# Only the formats it decodes with no outside library are built: its default
+# stb backend covers PNG and JPEG, and BMP, GIF, QOI, PNM, TGA, SVG and the
+# rest are its own code. AVIF, TIFF, WebP and JXL would each need a codec
+# library of their own, so they're off. Either backend gives 8 bits per
+# channel: stb loads 8-bit, and the libpng path strips 16-bit PNGs.
+set(SDLIMAGE_VENDORED OFF CACHE BOOL "" FORCE)
+set(SDLIMAGE_BACKEND_STB ON CACHE BOOL "" FORCE)
+set(SDLIMAGE_AVIF OFF CACHE BOOL "" FORCE)
+set(SDLIMAGE_TIF OFF CACHE BOOL "" FORCE)
+set(SDLIMAGE_WEBP OFF CACHE BOOL "" FORCE)
+set(SDLIMAGE_JXL OFF CACHE BOOL "" FORCE)
+set(SDLIMAGE_SAMPLES OFF CACHE BOOL "" FORCE)
+set(SDLIMAGE_TESTS OFF CACHE BOOL "" FORCE)
+set(SDLIMAGE_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    SDL3_image
+    GIT_REPOSITORY https://github.com/libsdl-org/SDL_image.git
+    GIT_TAG        release-3.2.6
+    GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(SDL3_image)
+
 add_executable(waveletting
     src/wav_main.cpp
     src/mother_wavelets.cpp
 )
-target_link_libraries(waveletting PRIVATE SDL3::SDL3 TBB::tbb pocketfft libzstd_static)
+target_link_libraries(waveletting PRIVATE SDL3::SDL3 SDL3_image::SDL3_image TBB::tbb pocketfft libzstd_static)
 enable_sanitizers(waveletting)
 
 # On Windows, copy the SDL3 and TBB DLLs next to the executable -- PocketFFT
@@ -128,6 +152,7 @@ if(WIN32)
     add_custom_command(TARGET waveletting POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:SDL3::SDL3>
+            $<TARGET_FILE:SDL3_image::SDL3_image>
             $<TARGET_FILE:TBB::tbb>
             $<TARGET_FILE_DIR:waveletting>
     )
@@ -208,6 +233,33 @@ add_executable(cwtdump_test tests/cwtdump_test.cpp src/mother_wavelets.cpp)
 target_link_libraries(cwtdump_test PRIVATE GTest::gtest_main TBB::tbb pocketfft libzstd_static)
 enable_sanitizers(cwtdump_test)
 
+# The image side of --cwtdump. wavelet2d.hpp (the 2D transform) and
+# image_cwtdump.hpp (its metadata and array) are pure logic, tested without
+# SDL. image_reader.hpp decodes files through SDL3_image, which needs no
+# display either: SDL_Init is never called.
+add_executable(wavelet2d_test tests/wavelet2d_test.cpp)
+target_link_libraries(wavelet2d_test PRIVATE GTest::gtest_main TBB::tbb pocketfft)
+enable_sanitizers(wavelet2d_test)
+
+add_executable(image_cwtdump_test tests/image_cwtdump_test.cpp src/mother_wavelets.cpp)
+target_link_libraries(image_cwtdump_test PRIVATE GTest::gtest_main TBB::tbb pocketfft libzstd_static)
+enable_sanitizers(image_cwtdump_test)
+
+add_executable(image_reader_test tests/image_reader_test.cpp)
+target_link_libraries(image_reader_test PRIVATE GTest::gtest_main SDL3::SDL3 SDL3_image::SDL3_image)
+enable_sanitizers(image_reader_test)
+
+# The image window. image_view.hpp (its arithmetic) and image_scale_builder.hpp
+# (its background thread) are tested without SDL; image_viewer.hpp draws with
+# SDL's software renderer into memory, so it needs no display either.
+add_executable(image_view_test tests/image_view_test.cpp)
+target_link_libraries(image_view_test PRIVATE GTest::gtest_main TBB::tbb pocketfft)
+enable_sanitizers(image_view_test)
+
+add_executable(image_viewer_test tests/image_viewer_test.cpp)
+target_link_libraries(image_viewer_test PRIVATE GTest::gtest_main SDL3::SDL3 TBB::tbb pocketfft)
+enable_sanitizers(image_viewer_test)
+
 # heatmap_fullscreen_hud_test can't call into wav_main.cpp (it's a
 # monolithic main(), not extracted testable functions -- see the comment
 # block above), so it reads wav_main.cpp's own source text at runtime and
@@ -241,4 +293,9 @@ gtest_discover_tests(concurrency_limits_test)
 gtest_discover_tests(ranges_test)
 gtest_discover_tests(wavelet_test)
 gtest_discover_tests(cwtdump_test)
+gtest_discover_tests(wavelet2d_test)
+gtest_discover_tests(image_cwtdump_test)
+gtest_discover_tests(image_reader_test)
+gtest_discover_tests(image_view_test)
+gtest_discover_tests(image_viewer_test)
 gtest_discover_tests(heatmap_fullscreen_hud_test)
