@@ -307,6 +307,40 @@ TEST(Profile, MapsScalesToXAndBack) {
     EXPECT_NEAR(scaleIndexOf(wl[8] * std::sqrt(wl[9] / wl[8]), wl), 8.5, 1e-9);
 }
 
+TEST(Profile, AmplitudeTicksAreRoundAndFitTheirMargin) {
+    const Rect plot{108, 8, 500, 168};
+    EXPECT_FLOAT_EQ(profileY(0, 0.4, plot), plot.y + plot.h);
+    EXPECT_FLOAT_EQ(profileY(0.4, 0.4, plot), plot.y + plot.h * 0.08f);
+    EXPECT_FLOAT_EQ(profileY(0, 0, plot), plot.y + plot.h); // nothing to show: the bottom line
+    EXPECT_EQ(amplitudeTickStep(0, plot, 28), 0);
+    EXPECT_NEAR(amplitudeTickStep(0.407, plot, 28), 0.1, 1e-12);
+
+    for (float h : {88.0f, 168.0f, 288.0f}) {
+        const Rect p{108, 8, 500, h};
+        for (double top = 1.3e-8; top < 3; top *= 1.037) {
+            const double step = amplitudeTickStep(top, p, 28);
+            EXPECT_GE(profileY(0, top, p) - profileY(step, top, p), 27.9) << top;
+            EXPECT_GE(profileY(step, top, p), p.y) << top; // at least one tick above 0
+            for (int i = 0; profileY(i * step, top, p) >= p.y; ++i) {
+                const std::string t = amplitudeLabel(i, step);
+                EXPECT_LE(t.size(), (size_t)kAmplitudeLabelChars) << t;
+                EXPECT_NEAR(std::stod(t), i * step, 1e-6 * step) << t;
+            }
+        }
+    }
+    EXPECT_EQ(amplitudeLabel(0, 0), "0");
+    EXPECT_EQ(amplitudeLabel(3, 0.05), "0.15");
+    EXPECT_EQ(amplitudeLabel(3, 5e-4), "0.0015");
+    EXPECT_EQ(amplitudeLabel(3, 5e-5), "1.5e-4");
+}
+
+TEST(Profile, TheMarginHoldsTheLongestLabel) {
+    const Rect panel{0, 400, 360, 200}, plot = profilePlot(panel);
+    EXPECT_GE(plot.x - 6 - kAmplitudeLabelChars * kCharWidth, panel.x);
+    EXPECT_LE(plot.x + plot.w, panel.x + panel.w);
+    EXPECT_GT(plot.w, 200);
+}
+
 TEST(Navigation, StepsStayInRange) {
     EXPECT_EQ(stepScale(10, 1, 49), 11);
     EXPECT_EQ(stepScale(48, 1, 49), 48);

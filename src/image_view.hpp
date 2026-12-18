@@ -10,7 +10,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <numbers>
+#include <string>
 #include <vector>
 
 #include <oneapi/tbb/blocked_range.h>
@@ -193,6 +195,7 @@ inline int detailPoolFactor(double zoom) { return std::max(1, (int)std::lround(1
 
 // Text is SDL's 8 px debug font at twice its size; a label line is that plus
 // a gap.
+inline constexpr float kCharWidth = 16.0f;
 inline constexpr float kLabelHeight = 24.0f;
 inline constexpr float kReadoutLineHeight = 20.0f;
 inline constexpr int kReadoutLines = 6;
@@ -221,10 +224,15 @@ inline Layout imageLayout(float width, float height, bool sliceOnly) {
     return l;
 }
 
+// The longest amplitude label (amplitudeLabel) the profile has room for.
+inline constexpr int kAmplitudeLabelChars = 6;
+
 // The profile's plot area inside its panel: room below for the wavelength
-// labels.
+// labels, and on the left for the amplitude's. The left margin is fixed, so
+// the wavelength axis stays put while the amplitude's labels change.
 inline Rect profilePlot(Rect panel) {
-    return {panel.x + 10, panel.y + 8, std::max(0.0f, panel.w - 20), std::max(0.0f, panel.h - 8 - 24)};
+    constexpr float left = kAmplitudeLabelChars * kCharWidth + 12.0f, right = 10.0f;
+    return {panel.x + left, panel.y + 8, std::max(0.0f, panel.w - left - right), std::max(0.0f, panel.h - 8 - 24)};
 }
 
 // ─── Colors ──────────────────────────────────────────────────────────────────
@@ -317,6 +325,35 @@ inline double profileX(double scale, int scales, Rect plot) {
 inline int scaleAtProfileX(double x, int scales, Rect plot) {
     if (scales <= 1 || plot.w <= 0) return 0;
     return std::clamp((int)std::lround((x - plot.x) / plot.w * (scales - 1)), 0, scales - 1);
+}
+
+// The profile's y axis: linear amplitude from 0 at the bottom. It follows the
+// hovered pixel: the curve's own peak, `top`, is always at this fraction of
+// the plot's height.
+inline constexpr double kProfilePeakHeight = 0.92;
+inline float profileY(double amplitude, double top, Rect plot) {
+    return plot.y + plot.h - (float)((top > 0 ? amplitude / top : 0.0) * kProfilePeakHeight) * plot.h;
+}
+
+// The spacing of that axis's ticks: the smallest 1, 2 or 5 x 10^k that keeps
+// them at least `minGap` screen pixels apart. 0 if there is nothing to label.
+inline double amplitudeTickStep(double top, Rect plot, double minGap) {
+    if (!(top > 0) || !(plot.h > 0)) return 0.0;
+    const double least = top / kProfilePeakHeight * minGap / plot.h;
+    const double decade = std::pow(10.0, std::floor(std::log10(least)));
+    for (double m : {1.0, 2.0, 5.0})
+        if (m * decade >= least) return m * decade;
+    return 10.0 * decade;
+}
+
+// Tick number i's label, at most kAmplitudeLabelChars long down to steps of
+// 1e-9. Steps under 0.0001 are written as powers of ten throughout, so one
+// axis doesn't mix the two.
+inline std::string amplitudeLabel(int i, double step) {
+    const double a = i * step;
+    if (i == 0 || step > 0.99e-4) return std::format("{:g}", a);
+    const int k = (int)std::floor(std::log10(a) + 1e-9);
+    return std::format("{:.3g}e{}", a / std::pow(10.0, k), k);
 }
 
 // Where a wavelength falls between the scales, as a fractional index.

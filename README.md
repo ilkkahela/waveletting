@@ -230,8 +230,10 @@ least 9 px on its shorter side.
 The large panel is the *slice*: the transform at one scale. Brightness is
 amplitude, each scale to its own peak. Beside it are the image itself, the
 *profile* (the hovered pixel's amplitude at every scale, so its peak tells
-the size of what is there) and a readout. The window opens on the middle
-scale while the others are computed in the background.
+the size of what is there) and a readout. The profile's amplitude axis is
+linear from 0 and fits each pixel's own peak: compare pixels by its numbers,
+not by the curve's height. The window opens on the middle scale while the
+others are computed in the background.
 
 | Input | Effect |
 |---|---|
@@ -245,6 +247,7 @@ scale while the others are computed in the background.
 | `G` | Toggle the cone of influence: inside the outline, nothing comes from the mirrored edges |
 | Drag | Pan. The slice and the image move together |
 | Scroll | Zoom at the cursor |
+| Ctrl+Scroll | Make the circle bigger or smaller: next coarser / finer scale |
 | Hover | Readout, the scale's size as a circle, and that pixel's profile |
 | `Home` | Reset the view to the whole image |
 | `Tab` | Slice fullscreen (hides the image, the profile and the readout) |

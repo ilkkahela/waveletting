@@ -231,6 +231,17 @@ private:
     }
 
     void wheel(float x, float y, float amount) {
+        // Ctrl: the circle's size, which is the scale. A step per notch; a
+        // touchpad's fractions add up to one.
+        if (SDL_GetModState() & SDL_KMOD_CTRL) {
+            if (wheelRest_ * amount < 0) wheelRest_ = 0;
+            wheelRest_ += std::clamp(amount, -100.0f, 100.0f);
+            const int steps = (int)wheelRest_;
+            wheelRest_ -= (float)steps;
+            scale_ = imgview::stepScale(scale_, steps, (int)wavelengths_.size());
+            return;
+        }
+        wheelRest_ = 0;
         const imgview::Layout l = layout();
         const double factor = std::pow(1.15, std::clamp((double)amount, -8.0, 8.0));
         const double fit = imgview::fitZoom(w_, h_, l.slice);
@@ -490,7 +501,19 @@ private:
                 top = std::max(top, amp[(size_t)s]);
                 if (peakScale < 0 || amp[(size_t)s] > amp[(size_t)peakScale]) peakScale = s;
             }
-        const auto yOf = [&](double a) { return plot.y + plot.h - (float)(top > 0 ? a / top : 0.0) * plot.h * 0.92f; };
+        const auto yOf = [&](double a) { return imgview::profileY(a, top, plot); };
+
+        // Amplitude ticks. The axis follows this pixel's own peak, so the
+        // labels change from pixel to pixel.
+        const double step = imgview::amplitudeTickStep(top, plot, 28.0);
+        for (int i = 0; i == 0 || (step > 0 && yOf(i * step) >= plot.y); ++i) {
+            const float y = yOf(i * step);
+            SDL_SetRenderDrawColor(r_, 40, 40, 60, 255);
+            SDL_RenderLine(r_, plot.x, y, plot.x + plot.w, y);
+            const std::string t = imgview::amplitudeLabel(i, step);
+            if (t.size() <= (size_t)imgview::kAmplitudeLabelChars)
+                text(plot.x - 6 - textWidth(t.size()), y - 8, t, SDL_Color{150, 150, 175, 255});
+        }
 
         // The current scale, and the one under the cursor.
         const auto vline = [&](int s, SDL_Color c) {
@@ -589,6 +612,7 @@ private:
             {"", ""},
             {"Drag", "Pan: the slice and the image move together"},
             {"Scroll", "Zoom at the cursor"},
+            {"Ctrl+Scroll", "Bigger / smaller circle: coarser / finer scale"},
             {"Hover", "Readout, the scale's size as a circle, and that pixel's profile"},
             {"Profile", "Click or drag to pick a scale"},
             {"", ""},
@@ -597,6 +621,7 @@ private:
             {"  orient.", "red = brighter to the left, cyan = to the right (edge direction)"},
             {"  signed e", "red = positive (bright), blue = negative (dark)"},
             {"Profile", "amplitude against scale at the hovered pixel; dim = inside the cone"},
+            {"  axis", "fits each pixel's own peak: compare the numbers"},
         };
         constexpr int numLines = (int)(sizeof(lines) / sizeof(lines[0]));
         const float ch = SDL_DEBUG_TEXT_FONT_CHARACTER_SIZE * kUiTextScale;
@@ -645,5 +670,6 @@ private:
     imgview::View view_;
     bool needsFit_ = true, sliceOnly_ = false, showHelp_ = false, showCone_ = true, quit_ = false;
     int hx_, hy_, profileHover_ = -1;
+    float wheelRest_ = 0; // Ctrl+scroll not yet worth a whole scale
     Drag drag_ = Drag::None;
 };

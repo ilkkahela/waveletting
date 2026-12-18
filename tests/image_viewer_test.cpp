@@ -205,6 +205,36 @@ TEST(ImageViewer, ScrollZoomsAboutTheCursorAndDragPans) {
     EXPECT_DOUBLE_EQ(v.view().zoom, z0);
 }
 
+TEST(ImageViewer, CtrlScrollChangesTheCirclesSizeInsteadOfZooming) {
+    Headless hl(1000, 640);
+    ImageViewer v(hl.renderer, blob(6), "blob.png");
+    v.render();
+    const imgview::Rect p = v.layout().slice;
+    const float sx = p.x + 100, sy = p.y + 150;
+    const double z0 = v.view().zoom;
+    const int mid = v.scale();
+    const SDL_Keymod before = SDL_GetModState();
+    SDL_SetModState(SDL_KMOD_LCTRL);
+    v.handleEvent(wheel(sx, sy, 1));
+    EXPECT_EQ(v.scale(), mid + 1); // coarser: a bigger circle
+    v.handleEvent(wheel(sx, sy, -3));
+    EXPECT_EQ(v.scale(), mid - 2);
+    // A touchpad's fractions add up, and turning back starts afresh.
+    for (int i = 0; i < 4; ++i) v.handleEvent(wheel(sx, sy, 0.25f));
+    EXPECT_EQ(v.scale(), mid - 1);
+    v.handleEvent(wheel(sx, sy, 0.75f));
+    v.handleEvent(wheel(sx, sy, -0.5f));
+    v.handleEvent(wheel(sx, sy, -0.5f));
+    EXPECT_EQ(v.scale(), mid - 2);
+    v.handleEvent(wheel(sx, sy, 1000));
+    EXPECT_EQ(v.scale(), v.builder().scales() - 1);
+    EXPECT_DOUBLE_EQ(v.view().zoom, z0);
+    SDL_SetModState(before);
+    v.handleEvent(wheel(sx, sy, 1));
+    EXPECT_EQ(v.scale(), v.builder().scales() - 1);
+    EXPECT_GT(v.view().zoom, z0);
+}
+
 TEST(ImageViewer, ClickingTheProfilePicksThatScale) {
     Headless hl(1000, 640);
     ImageViewer v(hl.renderer, blob(6), "blob.png");
